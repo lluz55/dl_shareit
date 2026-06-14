@@ -1161,51 +1161,7 @@ class _HomeScreenState extends State<HomeScreen> {
                   ),
                   onPressed: () async {
                     Navigator.of(context).pop();
-                    final parentDir = File(filePath).parent.path;
-                    final scaffoldMessenger = ScaffoldMessenger.of(context);
-                    try {
-                      if (Platform.isLinux) {
-                        final result = await Process.run('dbus-send', [
-                          '--session',
-                          '--dest=org.freedesktop.FileManager1',
-                          '--type=method_call',
-                          '/org/freedesktop/FileManager1',
-                          'org.freedesktop.FileManager1.ShowItems',
-                          'array:string:file://$filePath',
-                          'string:',
-                        ]);
-                        if (result.exitCode != 0) {
-                          await Process.run('xdg-open', [parentDir]);
-                        }
-                      } else {
-                        final result = await OpenFilex.open(parentDir);
-                        if (result.type != ResultType.done) {
-                          scaffoldMessenger.showSnackBar(
-                            SnackBar(
-                              content: Text(
-                                'Não foi possível abrir a pasta: ${result.message}',
-                              ),
-                              backgroundColor: colors.error,
-                            ),
-                          );
-                        }
-                      }
-                    } catch (e) {
-                      try {
-                        if (Platform.isLinux) {
-                          await Process.run('xdg-open', [parentDir]);
-                        } else {
-                          await OpenFilex.open(parentDir);
-                        }
-                      } catch (e2) {
-                        scaffoldMessenger.showSnackBar(
-                          SnackBar(
-                            content: Text('Erro ao abrir pasta: $e2'),
-                            backgroundColor: colors.error,
-                          ),
-                        );
-                      }
-                    }
+                    await _openInNativeManager(context, File(filePath).parent);
                   },
                   icon: const Icon(Icons.folder_open),
                   label: const Text('Mostrar no Gerenciador de Arquivos'),
@@ -1217,6 +1173,93 @@ class _HomeScreenState extends State<HomeScreen> {
         );
       },
     );
+  }
+
+  Future<void> _openTransferLocation(
+    BuildContext context,
+    PairingSession session,
+  ) async {
+    final path = _transferLocationPath(session);
+    if (path == null) return;
+    await _openInNativeManager(context, File(path));
+  }
+
+  String? _transferLocationPath(PairingSession session) {
+    if (session.remote.id == 'sender') {
+      if (_receiveDirPath == null || _receiveDirPath!.isEmpty) {
+        return null;
+      }
+      return p.join(_receiveDirPath!, session.id);
+    }
+    final sentFiles = session.files;
+    if (sentFiles == null || sentFiles.isEmpty) {
+      return null;
+    }
+    return sentFiles.first.path;
+  }
+
+  Future<void> _openInNativeManager(
+    BuildContext context,
+    FileSystemEntity entity,
+  ) async {
+    final colors = Theme.of(context).colorScheme;
+    final scaffoldMessenger = ScaffoldMessenger.of(context);
+    final path = entity.path;
+    final type = FileSystemEntity.typeSync(path);
+
+    try {
+      if (Platform.isLinux) {
+        if (type == FileSystemEntityType.directory) {
+          final result = await Process.run('xdg-open', [path]);
+          if (result.exitCode != 0) {
+            throw ProcessException('xdg-open', [path], 'exit ${result.exitCode}');
+          }
+          return;
+        }
+        final result = await Process.run('dbus-send', [
+          '--session',
+          '--dest=org.freedesktop.FileManager1',
+          '--type=method_call',
+          '/org/freedesktop/FileManager1',
+          'org.freedesktop.FileManager1.ShowItems',
+          'array:string:file://$path',
+          'string:',
+        ]);
+        if (result.exitCode != 0) {
+          final fallbackDir = type == FileSystemEntityType.directory
+              ? path
+              : File(path).parent.path;
+          final fallback = await Process.run('xdg-open', [fallbackDir]);
+          if (fallback.exitCode != 0) {
+            throw ProcessException(
+              'xdg-open',
+              [fallbackDir],
+              'exit ${fallback.exitCode}',
+            );
+          }
+        }
+      } else {
+        final targetPath = type == FileSystemEntityType.directory
+            ? path
+            : path;
+        final result = await OpenFilex.open(targetPath);
+        if (result.type != ResultType.done) {
+          scaffoldMessenger.showSnackBar(
+            SnackBar(
+              content: Text('Não foi possível abrir o local: ${result.message}'),
+              backgroundColor: colors.error,
+            ),
+          );
+        }
+      }
+    } catch (error) {
+      scaffoldMessenger.showSnackBar(
+        SnackBar(
+          content: Text('Erro ao abrir local: $error'),
+          backgroundColor: colors.error,
+        ),
+      );
+    }
   }
 
   Future<void> _showQuickPreview(BuildContext context, String filePath) async {
@@ -1290,34 +1333,14 @@ class _HomeScreenState extends State<HomeScreen> {
         title: const Text('DL ShareIt'),
         actions: [
           IconButton(
-            tooltip: 'Settings',
-            onPressed: _showSettings,
-            icon: const Icon(Icons.settings_outlined),
-          ),
-          IconButton(
             tooltip: 'Help',
             onPressed: _showTutorial,
             icon: const Icon(Icons.help_outline),
           ),
           IconButton(
-            tooltip: widget.useDynamicColor
-                ? 'Use custom colors'
-                : 'Use wallpaper colors',
-            onPressed: widget.onToggleDynamicColor,
-            icon: Icon(
-              widget.useDynamicColor
-                  ? Icons.palette_outlined
-                  : Icons.color_lens_outlined,
-            ),
-          ),
-          IconButton(
-            tooltip: 'Choose theme',
-            onPressed: _showThemeSettings,
-            icon: Icon(
-              Theme.of(context).brightness == Brightness.dark
-                  ? Icons.light_mode
-                  : Icons.dark_mode,
-            ),
+            tooltip: 'Settings',
+            onPressed: _showSettings,
+            icon: const Icon(Icons.settings_outlined),
           ),
         ],
       ),
@@ -1347,6 +1370,7 @@ class _HomeScreenState extends State<HomeScreen> {
               peers: _peers,
               receiveDirectoryPath: _receiveDirPath ?? '',
               onFileClick: _openFileOptions,
+              onTransferTap: _openTransferLocation,
               onViewAll: () {
                 Navigator.of(context).push(
                   MaterialPageRoute(
@@ -1356,6 +1380,7 @@ class _HomeScreenState extends State<HomeScreen> {
                       peers: _peers,
                       receiveDirectoryPath: _receiveDirPath ?? '',
                       onFileClick: _openFileOptions,
+                      onTransferTap: _openTransferLocation,
                       onClearHistory: _clearTransferHistory,
                       registerSessionsListener: (listener) {
                         _onSessionsChanged = listener;
@@ -1661,6 +1686,7 @@ class _RecentTransfersSection extends StatelessWidget {
     required this.peers,
     required this.receiveDirectoryPath,
     required this.onFileClick,
+    required this.onTransferTap,
     required this.onViewAll,
   });
 
@@ -1669,6 +1695,8 @@ class _RecentTransfersSection extends StatelessWidget {
   final List<DiscoveredPeer> peers;
   final String receiveDirectoryPath;
   final void Function(BuildContext context, String path) onFileClick;
+  final Future<void> Function(BuildContext context, PairingSession session)
+  onTransferTap;
   final VoidCallback onViewAll;
 
   @override
@@ -1764,6 +1792,7 @@ class _RecentTransfersSection extends StatelessWidget {
                         progress: progresses[entry.key],
                         receiveDirectoryPath: receiveDirectoryPath,
                         onFileClick: onFileClick,
+                        onTransferTap: onTransferTap,
                       );
                     },
                   ),
@@ -1782,6 +1811,7 @@ class AllTransfersPage extends StatefulWidget {
     required this.peers,
     required this.receiveDirectoryPath,
     required this.onFileClick,
+    required this.onTransferTap,
     required this.onClearHistory,
     required this.registerSessionsListener,
   });
@@ -1791,6 +1821,8 @@ class AllTransfersPage extends StatefulWidget {
   final List<DiscoveredPeer> peers;
   final String receiveDirectoryPath;
   final void Function(BuildContext context, String path) onFileClick;
+  final Future<void> Function(BuildContext context, PairingSession session)
+  onTransferTap;
   final Future<void> Function() onClearHistory;
   final ValueChanged<VoidCallback?> registerSessionsListener;
 
@@ -1882,6 +1914,7 @@ class _AllTransfersPageState extends State<AllTransfersPage> {
                     progress: widget.progresses[entry.key],
                     receiveDirectoryPath: widget.receiveDirectoryPath,
                     onFileClick: widget.onFileClick,
+                    onTransferTap: widget.onTransferTap,
                   );
                 },
               ),
@@ -2766,6 +2799,7 @@ class _PeerTransferTile extends StatelessWidget {
     required this.progress,
     required this.receiveDirectoryPath,
     required this.onFileClick,
+    required this.onTransferTap,
   });
 
   final String peerName;
@@ -2773,6 +2807,8 @@ class _PeerTransferTile extends StatelessWidget {
   final TransferProgress? progress;
   final String receiveDirectoryPath;
   final void Function(BuildContext context, String path) onFileClick;
+  final Future<void> Function(BuildContext context, PairingSession session)
+  onTransferTap;
 
   @override
   Widget build(BuildContext context) {
@@ -2793,11 +2829,18 @@ class _PeerTransferTile extends StatelessWidget {
       shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(16)),
       color: colors.surfaceContainerLow,
       elevation: 0,
-      child: Padding(
-        padding: const EdgeInsets.all(16),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          borderRadius: BorderRadius.circular(16),
+          onTap: isCompleted
+              ? () => onTransferTap(context, session)
+              : null,
+          child: Padding(
+            padding: const EdgeInsets.all(16),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
             Row(
               mainAxisAlignment: MainAxisAlignment.spaceBetween,
               children: [
@@ -2902,7 +2945,9 @@ class _PeerTransferTile extends StatelessWidget {
               const SizedBox(height: 6),
               _buildFilesList(context),
             ],
-          ],
+              ],
+            ),
+          ),
         ),
       ),
     );

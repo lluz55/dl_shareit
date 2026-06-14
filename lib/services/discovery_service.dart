@@ -8,26 +8,81 @@ import 'package:multicast_dns/multicast_dns.dart';
 
 import '../models/device.dart';
 
-class DiscoveryService {
-  DiscoveryService({MDnsClient? client}) : _client = client ?? MDnsClient();
+Future<NetworkInterface?> _findPhysicalInterface() async {
+  try {
+    final interfaces = await NetworkInterface.list(
+      includeLinkLocal: false,
+      type: InternetAddressType.IPv4,
+    );
+    
+    final virtualPattern = RegExp(
+      r'^(docker|vbox|virbr|br-|tun|tap|wg|veth|tailscale|lo|dummy)',
+      caseSensitive: false,
+    );
 
-  final MDnsClient _client;
+    // 1. Try to find a physical/real interface (not matching the pattern)
+    for (final interface in interfaces) {
+      if (virtualPattern.hasMatch(interface.name)) {
+        continue;
+      }
+      if (interface.addresses.any((addr) => !addr.isLoopback)) {
+        return interface;
+      }
+    }
+
+    // 2. Fallback: try any non-loopback interface
+    for (final interface in interfaces) {
+      if (interface.addresses.any((addr) => !addr.isLoopback)) {
+        return interface;
+      }
+    }
+  } catch (_) {}
+  return null;
+}
+
+class DiscoveryService {
+  DiscoveryService({MDnsClient? client}) : _client = client;
+
+  final MDnsClient? _client;
   final _peers = <String, DiscoveredPeer>{};
+  static const _channel = MethodChannel('dl_shareit/network');
 
   Stream<List<DiscoveredPeer>> scan({
     Duration timeout = const Duration(seconds: 4),
   }) async* {
-    await _client.start();
-    final ptrRecords = _client.lookup<PtrResourceRecord>(
-      ResourceRecordQuery.serverPointer(shareServiceType),
-    );
+    if (Platform.isAndroid) {
+      await _channel.invokeMethod<void>('acquireMulticastLock');
+    }
+    final client = _client ?? MDnsClient();
+    try {
+      final interface = await _findPhysicalInterface();
+      await client.start(
+        interfacesFactory: (InternetAddressType type) async {
+          if (interface != null) {
+            return [interface];
+          }
+          return NetworkInterface.list(
+            includeLinkLocal: false,
+            type: type,
+          );
+        },
+      );
+      final ptrRecords = client.lookup<PtrResourceRecord>(
+        ResourceRecordQuery.serverPointer(shareServiceType),
+      );
 
-    await for (final ptr in ptrRecords.timeout(
-      timeout,
-      onTimeout: (sink) => sink.close(),
-    )) {
-      await _resolve(ptr.domainName);
-      yield peers;
+      await for (final ptr in ptrRecords.timeout(
+        timeout,
+        onTimeout: (sink) => sink.close(),
+      )) {
+        await _resolve(ptr.domainName, client);
+        yield peers;
+      }
+    } finally {
+      client.stop();
+      if (Platform.isAndroid) {
+        await _channel.invokeMethod<void>('releaseMulticastLock');
+      }
     }
   }
 
@@ -37,13 +92,13 @@ class DiscoveryService {
     return values;
   }
 
-  Future<void> _resolve(String domainName) async {
+  Future<void> _resolve(String domainName, MDnsClient client) async {
     String? host;
     int? port;
     final txt = <String, String>{};
 
     await for (final srv
-        in _client
+        in client
             .lookup<SrvResourceRecord>(ResourceRecordQuery.service(domainName))
             .timeout(
               const Duration(seconds: 1),
@@ -51,7 +106,7 @@ class DiscoveryService {
             )) {
       port = srv.port;
       await for (final ip
-          in _client
+          in client
               .lookup<IPAddressResourceRecord>(
                 ResourceRecordQuery.addressIPv4(srv.target),
               )
@@ -64,7 +119,7 @@ class DiscoveryService {
     }
 
     await for (final record
-        in _client
+        in client
             .lookup<TxtResourceRecord>(ResourceRecordQuery.text(domainName))
             .timeout(
               const Duration(seconds: 1),
@@ -92,7 +147,7 @@ class DiscoveryService {
   }
 
   void stop() {
-    _client.stop();
+    _client?.stop();
   }
 }
 
@@ -125,7 +180,9 @@ class MdnsAdvertisement {
       await _channel.invokeMethod<void>('acquireMulticastLock');
     }
 
-    _address = await _localIPv4Address();
+    final interface = await _findPhysicalInterface();
+    _address = interface?.addresses.firstWhere((addr) => !addr.isLoopback) ??
+        InternetAddress.loopbackIPv4;
     _hostName = _dnsLabel('${identity.name}-${identity.shortId}');
     _socket = await RawDatagramSocket.bind(
       InternetAddress.anyIPv4,
@@ -137,7 +194,7 @@ class MdnsAdvertisement {
     _socket!
       ..broadcastEnabled = true
       ..multicastLoopback = true
-      ..joinMulticast(_mdnsAddress)
+      ..joinMulticast(_mdnsAddress, interface)
       ..listen(_handleSocketEvent);
 
     _sendAnnouncement();
@@ -155,41 +212,6 @@ class MdnsAdvertisement {
     if (Platform.isAndroid) {
       await _channel.invokeMethod<void>('releaseMulticastLock');
     }
-  }
-
-  Future<InternetAddress> _localIPv4Address() async {
-    final interfaces = await NetworkInterface.list(
-      includeLinkLocal: false,
-      type: InternetAddressType.IPv4,
-    );
-    
-    // Pattern to filter out virtual/local interfaces that are not part of the physical LAN
-    final virtualPattern = RegExp(
-      r'^(docker|vbox|virbr|br-|tun|tap|wg|veth|tailscale|lo|dummy)',
-      caseSensitive: false,
-    );
-
-    // First, try to find a physical/real interface (not matching the pattern)
-    for (final interface in interfaces) {
-      if (virtualPattern.hasMatch(interface.name)) {
-        continue;
-      }
-      for (final address in interface.addresses) {
-        if (!address.isLoopback) {
-          return address;
-        }
-      }
-    }
-
-    // Fallback: if no physical interface is found, try any non-loopback interface
-    for (final interface in interfaces) {
-      for (final address in interface.addresses) {
-        if (!address.isLoopback) {
-          return address;
-        }
-      }
-    }
-    return InternetAddress.loopbackIPv4;
   }
 
   void _handleSocketEvent(RawSocketEvent event) {

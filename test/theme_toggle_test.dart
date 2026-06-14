@@ -5,7 +5,7 @@ import 'package:dl_shareit/services/first_run_store.dart';
 
 void main() {
   testWidgets(
-    'clicking theme toggle button changes the theme without exceptions',
+    'theme controls are not exposed in the header',
     (tester) async {
       tester.view.physicalSize = const Size(1080, 1920);
       tester.view.devicePixelRatio = 1.0;
@@ -25,27 +25,10 @@ void main() {
       // Verify app starts
       expect(find.text('DL ShareIt'), findsWidgets);
 
-      // Find the theme toggle button. It has the 'Choose theme' tooltip.
-      final themeButton = find.byWidgetPredicate(
-        (widget) =>
-            widget is IconButton &&
-            widget.tooltip == 'Choose theme',
-      );
-      expect(themeButton, findsOneWidget);
-
-      // Tap it to open the theme bottom sheet
-      await tester.tap(themeButton);
-      await tester.pumpAndSettle();
-
-      // Verify the theme selection modal opens and displays options
-      expect(find.text('Escolher tema'), findsOneWidget);
-      expect(find.text('Padrão do sistema'), findsOneWidget);
-      expect(find.text('Tema claro'), findsOneWidget);
-      expect(find.text('Tema escuro'), findsOneWidget);
-
-      // Tap on 'Tema claro' to select it
-      await tester.tap(find.text('Tema claro'));
-      await tester.pumpAndSettle();
+      expect(find.byTooltip('Choose theme'), findsNothing);
+      expect(find.byTooltip('Use custom colors'), findsNothing);
+      expect(find.byTooltip('Use wallpaper colors'), findsNothing);
+      expect(find.byTooltip('Settings'), findsOneWidget);
     },
   );
 
