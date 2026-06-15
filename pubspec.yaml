@@ -31,6 +31,7 @@ dependencies:
   flutter:
     sdk: flutter
 
+  args: ^2.6.0
   crypto: ^3.0.7
   multicast_dns: ^0.3.3
   path: ^1.9.1

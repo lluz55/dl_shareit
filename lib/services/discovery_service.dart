@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
 
-import 'package:flutter/services.dart';
 import 'package:multicast_dns/multicast_dns.dart';
 
 import '../models/device.dart';
@@ -16,11 +15,28 @@ Future<NetworkInterface?> _findPhysicalInterface() async {
     );
     
     final virtualPattern = RegExp(
-      r'^(docker|vbox|virbr|br-|tun|tap|wg|veth|tailscale|lo|dummy)',
+      r'^(docker|vbox|virbr|br-|tun|tap|wg|veth|tailscale|lo|dummy|sdwan|vpn|ppp|ham|zerotier|zt|vmnet|vnic|vboxnet|anyconnect|utun|cni|flannel|kube|rmnet|ccmni|p2p|wlan-p2p)',
       caseSensitive: false,
     );
 
-    // 1. Try to find a physical/real interface (not matching the pattern)
+    final physicalPattern = RegExp(
+      r'^(wlan|wlp|wls|wl|eth|en|eno|ens|enp|ap|softap|ethernet|wi-fi)',
+      caseSensitive: false,
+    );
+
+    // 1. Try to find a physical interface (matching physicalPattern and not matching virtualPattern)
+    for (final interface in interfaces) {
+      if (virtualPattern.hasMatch(interface.name)) {
+        continue;
+      }
+      if (physicalPattern.hasMatch(interface.name)) {
+        if (interface.addresses.any((addr) => !addr.isLoopback)) {
+          return interface;
+        }
+      }
+    }
+
+    // 2. Try to find any real interface (not matching the virtual pattern)
     for (final interface in interfaces) {
       if (virtualPattern.hasMatch(interface.name)) {
         continue;
@@ -30,7 +46,7 @@ Future<NetworkInterface?> _findPhysicalInterface() async {
       }
     }
 
-    // 2. Fallback: try any non-loopback interface
+    // 3. Fallback: try any non-loopback interface
     for (final interface in interfaces) {
       if (interface.addresses.any((addr) => !addr.isLoopback)) {
         return interface;
@@ -41,17 +57,24 @@ Future<NetworkInterface?> _findPhysicalInterface() async {
 }
 
 class DiscoveryService {
-  DiscoveryService({MDnsClient? client}) : _client = client;
+  DiscoveryService({
+    MDnsClient? client,
+    Future<void> Function()? acquireMulticastLock,
+    Future<void> Function()? releaseMulticastLock,
+  })  : _client = client,
+        _acquireMulticastLock = acquireMulticastLock,
+        _releaseMulticastLock = releaseMulticastLock;
 
   final MDnsClient? _client;
+  final Future<void> Function()? _acquireMulticastLock;
+  final Future<void> Function()? _releaseMulticastLock;
   final _peers = <String, DiscoveredPeer>{};
-  static const _channel = MethodChannel('dl_shareit/network');
 
   Stream<List<DiscoveredPeer>> scan({
     Duration timeout = const Duration(seconds: 4),
   }) async* {
     if (Platform.isAndroid) {
-      await _channel.invokeMethod<void>('acquireMulticastLock');
+      await _acquireMulticastLock?.call();
     }
     final client = _client ?? MDnsClient();
     try {
@@ -59,6 +82,16 @@ class DiscoveryService {
       await client.start(
         interfacesFactory: (InternetAddressType type) async {
           if (interface != null) {
+            try {
+              final list = await NetworkInterface.list(
+                includeLinkLocal: false,
+                type: type,
+              );
+              final matches = list.where((i) => i.name == interface.name).toList();
+              if (matches.isNotEmpty) {
+                return matches;
+              }
+            } catch (_) {}
             return [interface];
           }
           return NetworkInterface.list(
@@ -81,7 +114,7 @@ class DiscoveryService {
     } finally {
       client.stop();
       if (Platform.isAndroid) {
-        await _channel.invokeMethod<void>('releaseMulticastLock');
+        await _releaseMulticastLock?.call();
       }
     }
   }
@@ -152,14 +185,20 @@ class DiscoveryService {
 }
 
 class MdnsAdvertisement {
-  MdnsAdvertisement(this.identity);
+  MdnsAdvertisement(
+    this.identity, {
+    Future<void> Function()? acquireMulticastLock,
+    Future<void> Function()? releaseMulticastLock,
+  })  : _acquireMulticastLock = acquireMulticastLock,
+        _releaseMulticastLock = releaseMulticastLock;
 
   final DeviceIdentity identity;
+  final Future<void> Function()? _acquireMulticastLock;
+  final Future<void> Function()? _releaseMulticastLock;
   RawDatagramSocket? _socket;
   Timer? _announcementTimer;
   InternetAddress? _address;
   String? _hostName;
-  static const _channel = MethodChannel('dl_shareit/network');
   static final _mdnsAddress = InternetAddress('224.0.0.251');
   static const _mdnsPort = 5353;
   static const _ttl = 120;
@@ -177,7 +216,7 @@ class MdnsAdvertisement {
     }
 
     if (Platform.isAndroid) {
-      await _channel.invokeMethod<void>('acquireMulticastLock');
+      await _acquireMulticastLock?.call();
     }
 
     final interface = await _findPhysicalInterface();
@@ -210,7 +249,7 @@ class MdnsAdvertisement {
     _socket?.close();
     _socket = null;
     if (Platform.isAndroid) {
-      await _channel.invokeMethod<void>('releaseMulticastLock');
+      await _releaseMulticastLock?.call();
     }
   }
 

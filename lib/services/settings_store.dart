@@ -1,36 +1,39 @@
 import 'dart:convert';
 import 'dart:io';
 import 'package:path/path.dart' as p;
-import 'package:path_provider/path_provider.dart';
 
 class SettingsStore {
-  SettingsStore({String appName = 'dl_shareit', String? storagePath})
-    : _appName = appName,
-      _storagePath = storagePath;
+  SettingsStore({
+    String appName = 'dl_shareit',
+    String? storagePath,
+    Future<String?> Function()? resolveAppSupportDir,
+  })  : _appName = appName,
+        _storagePath = storagePath,
+        _resolveAppSupportDir = resolveAppSupportDir;
 
   final String _appName;
   final String? _storagePath;
+  final Future<String?> Function()? _resolveAppSupportDir;
 
   Future<File> _settingsFile() async {
     if (_storagePath != null) {
       return File(_storagePath);
     }
     try {
-      final directory = await getApplicationSupportDirectory();
-      return File(p.join(directory.path, 'settings.json'));
-    } catch (_) {
-      // Fallback for test environment or if path_provider fails
-      final configHome = Platform.environment['XDG_CONFIG_HOME'];
-      final home = Platform.environment['HOME'];
-
-      if (Platform.isLinux && configHome != null && configHome.isNotEmpty) {
-        return File(p.join(configHome, _appName, 'settings.json'));
+      final dir = await _resolveAppSupportDir?.call();
+      if (dir != null) {
+        return File(p.join(dir, 'settings.json'));
       }
-      if (home != null && home.isNotEmpty) {
-        return File(p.join(home, '.config', _appName, 'settings.json'));
-      }
-      return File(p.join(Directory.systemTemp.path, _appName, 'settings.json'));
+    } catch (_) {}
+    final configHome = Platform.environment['XDG_CONFIG_HOME'];
+    final home = Platform.environment['HOME'];
+    if (Platform.isLinux && configHome != null && configHome.isNotEmpty) {
+      return File(p.join(configHome, _appName, 'settings.json'));
     }
+    if (home != null && home.isNotEmpty) {
+      return File(p.join(home, '.config', _appName, 'settings.json'));
+    }
+    return File(p.join(Directory.systemTemp.path, _appName, 'settings.json'));
   }
 
   Future<Map<String, dynamic>> readSettings() async {

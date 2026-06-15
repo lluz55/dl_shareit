@@ -96,7 +96,10 @@ class _ShareItAppState extends State<ShareItApp> {
   var _themeMode = ThemeMode.system;
   var _useDynamicColor = true;
   var _colorTheme = 'indigo';
-  final _settingsStore = SettingsStore();
+  final _settingsStore = SettingsStore(
+    resolveAppSupportDir: () async =>
+        (await getApplicationSupportDirectory()).path,
+  );
 
   @override
   void initState() {
@@ -189,6 +192,7 @@ class _ShareItAppState extends State<ShareItApp> {
 
         return MaterialApp(
           title: 'DL ShareIt',
+          debugShowCheckedModeBanner: false,
           theme: ThemeData(
             colorScheme: lightColorScheme,
             useMaterial3: true,
@@ -253,11 +257,20 @@ class HomeScreen extends StatefulWidget {
 class _HomeScreenState extends State<HomeScreen> {
   late DeviceIdentity _identity;
   LocalShareServer? _server;
-  final _discovery = DiscoveryService();
+  static const _networkChannel = MethodChannel('dl_shareit/network');
+  final _discovery = DiscoveryService(
+    acquireMulticastLock: () =>
+        _networkChannel.invokeMethod('acquireMulticastLock'),
+    releaseMulticastLock: () =>
+        _networkChannel.invokeMethod('releaseMulticastLock'),
+  );
   final _filePicker = FilePickerService();
   final _firstRunStore = FirstRunStore();
   final _historyService = HistoryService();
-  final _settingsStore = SettingsStore();
+  final _settingsStore = SettingsStore(
+    resolveAppSupportDir: () async =>
+        (await getApplicationSupportDirectory()).path,
+  );
   final _transferClient = TransferClient();
   final _textController = TextEditingController();
   final _files = <TransferFile>[];
@@ -270,6 +283,7 @@ class _HomeScreenState extends State<HomeScreen> {
   String _status = 'Starting local receiver';
   String? _copyableError;
   bool _busy = false;
+  bool _isScanning = false;
   String? _receiveDirPath;
   VoidCallback? _onPeersChanged;
   VoidCallback? _onSessionsChanged;
@@ -333,7 +347,13 @@ class _HomeScreenState extends State<HomeScreen> {
         name: _identity.name,
         port: port,
       );
-      _advertisement = MdnsAdvertisement(_identity);
+      _advertisement = MdnsAdvertisement(
+        _identity,
+        acquireMulticastLock: () =>
+            _networkChannel.invokeMethod('acquireMulticastLock'),
+        releaseMulticastLock: () =>
+            _networkChannel.invokeMethod('releaseMulticastLock'),
+      );
       await _advertisement!.start();
       _server!.onPairingRequest.listen(_handleIncomingPairing);
       _server!.onProgress.listen((progress) {
@@ -678,19 +698,15 @@ class _HomeScreenState extends State<HomeScreen> {
     await _settingsStore.saveDeviceName(trimmed);
     if (_advertisement != null) {
       await _advertisement?.stop();
-      _advertisement = MdnsAdvertisement(_identity);
+      _advertisement = MdnsAdvertisement(
+        _identity,
+        acquireMulticastLock: () =>
+            _networkChannel.invokeMethod('acquireMulticastLock'),
+        releaseMulticastLock: () =>
+            _networkChannel.invokeMethod('releaseMulticastLock'),
+      );
       await _advertisement?.start();
     }
-  }
-
-  void _showThemeSettings() {
-    _showBottomSheet(
-      context,
-      _ThemeBottomSheet(
-        themeMode: widget.themeMode,
-        onThemeModeChanged: widget.onThemeModeChanged,
-      ),
-    );
   }
 
   void _showSettings() {
@@ -803,6 +819,7 @@ class _HomeScreenState extends State<HomeScreen> {
   Future<void> _scan() async {
     setState(() {
       _busy = true;
+      _isScanning = true;
       _status = 'Scanning LAN';
     });
     try {
@@ -823,7 +840,10 @@ class _HomeScreenState extends State<HomeScreen> {
     } catch (error) {
       _showError('Discovery failed: $error');
     } finally {
-      setState(() => _busy = false);
+      setState(() {
+        _busy = false;
+        _isScanning = false;
+      });
     }
   }
 
@@ -993,6 +1013,7 @@ class _HomeScreenState extends State<HomeScreen> {
   }) async {
     return await showDialog<bool>(
           context: context,
+          barrierDismissible: false,
           builder: (context) => AlertDialog(
             title: Text(
               peers.length == 1
@@ -1212,7 +1233,9 @@ class _HomeScreenState extends State<HomeScreen> {
         if (type == FileSystemEntityType.directory) {
           final result = await Process.run('xdg-open', [path]);
           if (result.exitCode != 0) {
-            throw ProcessException('xdg-open', [path], 'exit ${result.exitCode}');
+            throw ProcessException('xdg-open', [
+              path,
+            ], 'exit ${result.exitCode}');
           }
           return;
         }
@@ -1231,22 +1254,20 @@ class _HomeScreenState extends State<HomeScreen> {
               : File(path).parent.path;
           final fallback = await Process.run('xdg-open', [fallbackDir]);
           if (fallback.exitCode != 0) {
-            throw ProcessException(
-              'xdg-open',
-              [fallbackDir],
-              'exit ${fallback.exitCode}',
-            );
+            throw ProcessException('xdg-open', [
+              fallbackDir,
+            ], 'exit ${fallback.exitCode}');
           }
         }
       } else {
-        final targetPath = type == FileSystemEntityType.directory
-            ? path
-            : path;
+        final targetPath = type == FileSystemEntityType.directory ? path : path;
         final result = await OpenFilex.open(targetPath);
         if (result.type != ResultType.done) {
           scaffoldMessenger.showSnackBar(
             SnackBar(
-              content: Text('Não foi possível abrir o local: ${result.message}'),
+              content: Text(
+                'Não foi possível abrir o local: ${result.message}',
+              ),
               backgroundColor: colors.error,
             ),
           );
@@ -1556,8 +1577,18 @@ class _HomeScreenState extends State<HomeScreen> {
         ),
       ),
       floatingActionButton: AnimatedScanFAB(
-        onPressed: _busy ? null : _scan,
-        isScanning: _busy,
+        onPressed: _busy
+            ? null
+            : (_selectedPeerIds.isNotEmpty &&
+                    (_files.isNotEmpty ||
+                        _textController.text.trim().isNotEmpty)
+                ? _sendToSelected
+                : _scan),
+        isScanning: _isScanning,
+        isSendMode: !_busy &&
+            _selectedPeerIds.isNotEmpty &&
+            (_files.isNotEmpty || _textController.text.trim().isNotEmpty),
+        sendCount: _selectedPeerIds.length,
       ),
       floatingActionButtonLocation: const _OffsetFloatingActionButtonLocation(),
     );
@@ -1764,7 +1795,7 @@ class _RecentTransfersSection extends StatelessWidget {
           ),
           const SizedBox(height: 12),
           SizedBox(
-            height: 390, // Fixed height equivalent to 5 items
+            height: (MediaQuery.sizeOf(context).height * 0.35).clamp(180.0, 450.0),
             child: sessions.isEmpty
                 ? Center(
                     child: Text(
@@ -2833,118 +2864,116 @@ class _PeerTransferTile extends StatelessWidget {
         color: Colors.transparent,
         child: InkWell(
           borderRadius: BorderRadius.circular(16),
-          onTap: isCompleted
-              ? () => onTransferTap(context, session)
-              : null,
+          onTap: isCompleted ? () => onTransferTap(context, session) : null,
           child: Padding(
             padding: const EdgeInsets.all(16),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-            Row(
-              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-              children: [
-                Expanded(
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text(
-                        peerName,
-                        style: const TextStyle(
+                Row(
+                  mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                  children: [
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            peerName,
+                            style: const TextStyle(
+                              fontWeight: FontWeight.bold,
+                              fontSize: 14,
+                            ),
+                          ),
+                          const SizedBox(height: 2),
+                          Text(
+                            _getTransferTypeDescription(session),
+                            style: TextStyle(
+                              fontSize: 12,
+                              color: colors.onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                    Container(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: 8,
+                        vertical: 4,
+                      ),
+                      decoration: BoxDecoration(
+                        color: statusColor.withValues(alpha: 0.12),
+                        borderRadius: BorderRadius.circular(8),
+                      ),
+                      child: Text(
+                        session.state.name.toUpperCase(),
+                        style: TextStyle(
+                          fontSize: 10,
                           fontWeight: FontWeight.bold,
-                          fontSize: 14,
+                          color: statusColor,
                         ),
                       ),
-                      const SizedBox(height: 2),
+                    ),
+                  ],
+                ),
+                if (session.errorMessage != null) ...[
+                  const SizedBox(height: 8),
+                  Text(
+                    session.errorMessage!,
+                    style: TextStyle(color: colors.error, fontSize: 12),
+                  ),
+                ],
+                if (progress != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                    progress!.fileName,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      fontWeight: FontWeight.w500,
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+                  const SizedBox(height: 6),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: progress!.fileRatio,
+                      minHeight: 4,
+                      backgroundColor: colors.surfaceContainerHigh,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                    children: [
                       Text(
-                        _getTransferTypeDescription(session),
-                        style: TextStyle(
-                          fontSize: 12,
-                          color: colors.onSurfaceVariant,
+                        'Total: ${formatSize(progress!.totalSentBytes)} / ${formatSize(progress!.totalBytes)}',
+                        style: theme.textTheme.bodySmall,
+                      ),
+                      Text(
+                        '${(progress!.totalRatio * 100).round()}%',
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          fontWeight: FontWeight.bold,
                         ),
                       ),
                     ],
                   ),
-                ),
-                Container(
-                  padding: const EdgeInsets.symmetric(
-                    horizontal: 8,
-                    vertical: 4,
-                  ),
-                  decoration: BoxDecoration(
-                    color: statusColor.withValues(alpha: 0.12),
-                    borderRadius: BorderRadius.circular(8),
-                  ),
-                  child: Text(
-                    session.state.name.toUpperCase(),
-                    style: TextStyle(
-                      fontSize: 10,
-                      fontWeight: FontWeight.bold,
-                      color: statusColor,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-            if (session.errorMessage != null) ...[
-              const SizedBox(height: 8),
-              Text(
-                session.errorMessage!,
-                style: TextStyle(color: colors.error, fontSize: 12),
-              ),
-            ],
-            if (progress != null) ...[
-              const SizedBox(height: 12),
-              Text(
-                progress!.fileName,
-                style: theme.textTheme.bodySmall?.copyWith(
-                  fontWeight: FontWeight.w500,
-                ),
-                maxLines: 1,
-                overflow: TextOverflow.ellipsis,
-              ),
-              const SizedBox(height: 6),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(4),
-                child: LinearProgressIndicator(
-                  value: progress!.fileRatio,
-                  minHeight: 4,
-                  backgroundColor: colors.surfaceContainerHigh,
-                ),
-              ),
-              const SizedBox(height: 8),
-              Row(
-                mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                children: [
-                  Text(
-                    'Total: ${formatSize(progress!.totalSentBytes)} / ${formatSize(progress!.totalBytes)}',
-                    style: theme.textTheme.bodySmall,
-                  ),
-                  Text(
-                    '${(progress!.totalRatio * 100).round()}%',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      fontWeight: FontWeight.bold,
+                  const SizedBox(height: 4),
+                  ClipRRect(
+                    borderRadius: BorderRadius.circular(4),
+                    child: LinearProgressIndicator(
+                      value: progress!.totalRatio,
+                      minHeight: 6,
+                      backgroundColor: colors.surfaceContainerHigh,
+                      valueColor: AlwaysStoppedAnimation<Color>(colors.primary),
                     ),
                   ),
                 ],
-              ),
-              const SizedBox(height: 4),
-              ClipRRect(
-                borderRadius: BorderRadius.circular(4),
-                child: LinearProgressIndicator(
-                  value: progress!.totalRatio,
-                  minHeight: 6,
-                  backgroundColor: colors.surfaceContainerHigh,
-                  valueColor: AlwaysStoppedAnimation<Color>(colors.primary),
-                ),
-              ),
-            ],
-            if (isCompleted) ...[
-              const SizedBox(height: 12),
-              const Divider(),
-              const SizedBox(height: 6),
-              _buildFilesList(context),
-            ],
+                if (isCompleted) ...[
+                  const SizedBox(height: 12),
+                  const Divider(),
+                  const SizedBox(height: 6),
+                  _buildFilesList(context),
+                ],
               ],
             ),
           ),
@@ -3076,10 +3105,14 @@ class AnimatedScanFAB extends StatefulWidget {
     super.key,
     required this.onPressed,
     required this.isScanning,
+    this.isSendMode = false,
+    this.sendCount = 0,
   });
 
   final VoidCallback? onPressed;
   final bool isScanning;
+  final bool isSendMode;
+  final int sendCount;
 
   @override
   State<AnimatedScanFAB> createState() => _AnimatedScanFABState();
@@ -3131,9 +3164,17 @@ class _AnimatedScanFABState extends State<AnimatedScanFAB>
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
     final isScanning = widget.isScanning;
-    final double width = isScanning ? 150.0 : 56.0;
+    final isSendMode = widget.isSendMode;
+    final double width = isScanning ? 150.0 : (isSendMode ? 160.0 : 56.0);
     final double height = 56.0;
-    final double radius = isScanning ? 28.0 : 16.0;
+    final double radius = (isScanning || isSendMode) ? 28.0 : 16.0;
+
+    final Color bgColor = isSendMode
+        ? colors.secondary
+        : (isScanning ? colors.primary : colors.primaryContainer);
+    final Color fgColor = isSendMode
+        ? colors.onSecondary
+        : (isScanning ? colors.onPrimary : colors.onPrimaryContainer);
 
     return Stack(
       alignment: Alignment.center,
@@ -3175,13 +3216,12 @@ class _AnimatedScanFABState extends State<AnimatedScanFAB>
           width: width,
           height: height,
           decoration: BoxDecoration(
-            color: isScanning ? colors.primary : colors.primaryContainer,
+            color: bgColor,
             borderRadius: BorderRadius.circular(radius),
             boxShadow: [
               BoxShadow(
-                color: colors.primary.withValues(
-                  alpha: isScanning ? 0.35 : 0.15,
-                ),
+                color: (isSendMode ? colors.secondary : colors.primary)
+                    .withValues(alpha: isScanning ? 0.35 : 0.15),
                 blurRadius: isScanning ? 12 : 6,
                 offset: const Offset(0, 3),
               ),
@@ -3199,25 +3239,36 @@ class _AnimatedScanFABState extends State<AnimatedScanFAB>
                   child: Row(
                     mainAxisAlignment: MainAxisAlignment.center,
                     children: [
-                      RotationTransition(
-                        turns: _rotationController,
-                        child: Icon(
-                          isScanning ? Icons.radar : Icons.wifi_find,
-                          color: isScanning
-                              ? colors.onPrimary
-                              : colors.onPrimaryContainer,
-                        ),
-                      ),
-                      if (isScanning) ...[
+                      if (isSendMode) ...[
+                        Icon(Icons.send_rounded, color: fgColor),
                         const SizedBox(width: 8),
                         Text(
-                          'Scanning...',
+                          'Enviar para ${widget.sendCount}',
                           style: TextStyle(
-                            color: colors.onPrimary,
+                            color: fgColor,
                             fontWeight: FontWeight.bold,
                             fontSize: 14,
                           ),
                         ),
+                      ] else ...[
+                        RotationTransition(
+                          turns: _rotationController,
+                          child: Icon(
+                            isScanning ? Icons.radar : Icons.wifi_find,
+                            color: fgColor,
+                          ),
+                        ),
+                        if (isScanning) ...[
+                          const SizedBox(width: 8),
+                          Text(
+                            'Scanning...',
+                            style: TextStyle(
+                              color: fgColor,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 14,
+                            ),
+                          ),
+                        ],
                       ],
                     ],
                   ),
