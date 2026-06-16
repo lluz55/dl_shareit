@@ -37,7 +37,7 @@
 
       dl_shareit = pkgs.stdenv.mkDerivation {
         pname = "dl_shareit";
-        version = "1.0.0";
+        version = "1.0.1";
 
         src = ./dl_shareit-linux-x64.tar.gz;
 
