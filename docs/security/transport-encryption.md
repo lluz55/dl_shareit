@@ -1,6 +1,6 @@
 # Transport encryption proposal
 
-Status: proposal (not implemented). Priority: High.
+Status: implemented (Option A) in branch sec/tls; see CHANGELOG.md. Not yet done: persistent pin store with changed-fingerprint warning, mTLS. Priority: High.
 
 ## Problem
 

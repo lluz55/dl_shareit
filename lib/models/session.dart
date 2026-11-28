@@ -5,6 +5,7 @@ import 'package:crypto/crypto.dart';
 import 'package:uuid/uuid.dart';
 
 import 'device.dart';
+import '../services/device_certificate.dart';
 import 'transfer.dart';
 
 enum SessionState {
@@ -86,6 +87,15 @@ class PairingSession {
   final String? errorMessage;
   final List<TransferFile>? files;
   final String? text;
+
+  /// Confirmation code shown on both devices (null if a fingerprint is
+  /// unknown, e.g. a restored legacy session).
+  String? get confirmationCode {
+    final a = local.fingerprint;
+    final b = remote.fingerprint;
+    if (a == null || b == null) return null;
+    return DeviceCertificate.confirmationCode(a, b);
+  }
 
   PairingSession transition(SessionState next, {String? message}) {
     if (!_allowedTransitions[state]!.contains(next)) {

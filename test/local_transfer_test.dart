@@ -6,8 +6,10 @@ import 'package:path/path.dart' as p;
 
 import 'package:dl_shareit/models/device.dart';
 import 'package:dl_shareit/models/transfer.dart';
+import 'package:dl_shareit/services/device_certificate.dart';
 import 'package:dl_shareit/services/local_share_server.dart';
 import 'package:dl_shareit/services/transfer_client.dart';
+import 'tls_test_helpers.dart';
 
 void main() {
   test('sends multiple files to a local receiver', () async {
@@ -17,9 +19,11 @@ void main() {
       ..writeAsStringSync('alpha');
     final sourceB = File(p.join(temp.path, 'b.txt'))..writeAsStringSync('beta');
     final identity = DeviceIdentity(id: 'receiver', name: 'Receiver', port: 0);
+    final cert = newTestCertificate();
     final server = LocalShareServer(
       identity: identity,
       receiveDirectory: receiveDir,
+      certificate: cert,
     );
     final port = await server.start();
 
@@ -32,7 +36,9 @@ void main() {
       ];
       final progress = <TransferProgress>[];
       await TransferClient().send(
-        peerBaseUri: Uri(scheme: 'http', host: '127.0.0.1', port: port),
+        peerBaseUri: Uri(scheme: 'https', host: '127.0.0.1', port: port),
+        peerFingerprint: cert.fingerprint,
+        localFingerprint: testClientFingerprint,
         sessionId: 'session-test',
         pin: '000000',
         senderName: 'Test Sender',
@@ -69,9 +75,11 @@ void main() {
       ..createSync(recursive: true);
     File(p.join(sessionDir.path, 'a.txt.part')).writeAsStringSync('al');
     final identity = DeviceIdentity(id: 'receiver', name: 'Receiver', port: 0);
+    final cert = newTestCertificate();
     final server = LocalShareServer(
       identity: identity,
       receiveDirectory: receiveDir,
+      certificate: cert,
     );
     final port = await server.start();
 
@@ -80,7 +88,9 @@ void main() {
 
       final progress = <TransferProgress>[];
       await TransferClient().send(
-        peerBaseUri: Uri(scheme: 'http', host: '127.0.0.1', port: port),
+        peerBaseUri: Uri(scheme: 'https', host: '127.0.0.1', port: port),
+        peerFingerprint: cert.fingerprint,
+        localFingerprint: testClientFingerprint,
         sessionId: 'session-resume',
         pin: '000000',
         senderName: 'Test Sender',
@@ -107,16 +117,18 @@ void main() {
     final temp = await Directory.systemTemp.createTemp('dl-shareit-auth-test-');
     final receiveDir = Directory(p.join(temp.path, 'received'));
     final identity = DeviceIdentity(id: 'receiver', name: 'Receiver', port: 0);
+    final cert = newTestCertificate();
     final server = LocalShareServer(
       identity: identity,
       receiveDirectory: receiveDir,
+      certificate: cert,
     );
     final port = await server.start();
-    final client = HttpClient();
+    final client = DeviceCertificate.pinnedClient(cert.fingerprint);
 
     try {
       final uri = Uri(
-        scheme: 'http',
+        scheme: 'https',
         host: '127.0.0.1',
         port: port,
         path: '/sessions/session-auth/files',
@@ -155,18 +167,20 @@ void main() {
         name: 'Receiver',
         port: 0,
       );
+      final cert = newTestCertificate();
       final server = LocalShareServer(
         identity: identity,
         receiveDirectory: receiveDir,
+        certificate: cert,
       );
       final port = await server.start();
-      final client = HttpClient();
+      final client = DeviceCertificate.pinnedClient(cert.fingerprint);
 
       try {
         server.onPairingRequest.listen((req) => req.accept());
-        final token = await _pairForToken(port, 'session-conflict');
+        final token = await _pairForToken(port, 'session-conflict', client);
         final uri = Uri(
-          scheme: 'http',
+          scheme: 'https',
           host: '127.0.0.1',
           port: port,
           path: '/sessions/session-conflict/files',
@@ -191,13 +205,20 @@ void main() {
   );
 }
 
-Future<String> _pairForToken(int port, String sessionId) async {
-  final socket = await WebSocket.connect(
-    'ws://127.0.0.1:$port/sessions/$sessionId',
-  );
+Future<String> _pairForToken(
+  int port,
+  String sessionId,
+  HttpClient client,
+) async {
+  final socket = await connectPinnedWs(port, '/sessions/$sessionId', client);
   try {
     socket.add(
-      jsonEncode({'type': 'pin', 'pin': '000000', 'senderName': 'Test Sender'}),
+      jsonEncode({
+        'type': 'pin',
+        'pin': '000000',
+        'senderName': 'Test Sender',
+        'clientFp': testClientFingerprint,
+      }),
     );
     final raw = await socket.first.timeout(const Duration(seconds: 5));
     final data = jsonDecode(raw as String) as Map<String, dynamic>;

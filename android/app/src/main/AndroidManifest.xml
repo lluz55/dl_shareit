@@ -3,12 +3,11 @@
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <uses-permission android:name="android.permission.CHANGE_WIFI_MULTICAST_STATE" />
 
-    <!-- Local LAN transfers use HTTP between peer devices. -->
+    <!-- Local LAN transfers use TLS with pinned self-signed certificates; no cleartext traffic. -->
     <application
         android:label="dl_shareit"
         android:name="${applicationName}"
-        android:icon="@mipmap/ic_launcher"
-        android:usesCleartextTraffic="true">
+        android:icon="@mipmap/ic_launcher">
         <activity
             android:name=".MainActivity"
             android:exported="true"

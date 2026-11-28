@@ -8,6 +8,7 @@ import 'package:uuid/uuid.dart';
 import '../lib/models/device.dart';
 import '../lib/models/session.dart';
 import '../lib/models/transfer.dart';
+import '../lib/services/device_certificate.dart';
 import '../lib/services/discovery_service.dart';
 import '../lib/services/local_share_server.dart';
 import '../lib/services/settings_store.dart';
@@ -33,15 +34,57 @@ String _receiveDir() {
   return p.join(home, 'Downloads', _appName);
 }
 
-Future<DeviceIdentity> _loadIdentity() async {
+// Persistent TLS identity (key file mode 0600) next to the settings file.
+Future<DeviceCertificate> _loadCertificate() => DeviceCertificateStore(
+  Directory(p.dirname(_settingsPath())),
+).loadOrCreate();
+
+// Parses "host:port/<sha256-fingerprint>" (fingerprint required: the CLI never
+// trusts an unpinned certificate).
+DiscoveredPeer? _parseDirect(String query) {
+  final slash = query.indexOf('/');
+  final addr = slash < 0 ? query : query.substring(0, slash);
+  final fp = slash < 0 ? null : query.substring(slash + 1).toLowerCase();
+  final colonIdx = addr.lastIndexOf(':');
+  if (colonIdx <= 0) return null;
+  final host = addr.substring(0, colonIdx);
+  final port = int.tryParse(addr.substring(colonIdx + 1));
+  if (port == null) return null;
+  if (!DeviceCertificate.isValidFingerprint(fp)) {
+    stderr.writeln(
+      'Direct addresses must pin the peer certificate: host:port/<sha256 hex>',
+    );
+    exit(1);
+  }
+  return DiscoveredPeer(
+    identity: DeviceIdentity(
+      id: 'direct',
+      name: host,
+      port: port,
+      fingerprint: fp,
+    ),
+    host: host,
+    lastSeen: DateTime.now(),
+  );
+}
+
+Future<DeviceIdentity> _loadIdentity(DeviceCertificate certificate) async {
   final store = SettingsStore(storagePath: _settingsPath());
   final settings = await store.readSettings();
   final name = (settings['deviceName'] as String?)?.trim();
-  final fallback = Platform.localHostname.isEmpty ? 'DL ShareIt CLI' : Platform.localHostname;
-  return DeviceIdentity.local(name: name ?? fallback, port: 0);
+  final fallback = Platform.localHostname.isEmpty
+      ? 'DL ShareIt CLI'
+      : Platform.localHostname;
+  return DeviceIdentity.local(
+    name: name ?? fallback,
+    port: 0,
+    fingerprint: certificate.fingerprint,
+  );
 }
 
-Future<List<DiscoveredPeer>> _scan({Duration timeout = const Duration(seconds: 4)}) async {
+Future<List<DiscoveredPeer>> _scan({
+  Duration timeout = const Duration(seconds: 4),
+}) async {
   final discovery = DiscoveryService();
   List<DiscoveredPeer> last = [];
   await for (final peers in discovery.scan(timeout: timeout)) {
@@ -51,19 +94,8 @@ Future<List<DiscoveredPeer>> _scan({Duration timeout = const Duration(seconds: 4
 }
 
 DiscoveredPeer? _resolvePeer(List<DiscoveredPeer> peers, String query) {
-  // host:port direct address
-  final colonIdx = query.lastIndexOf(':');
-  if (colonIdx > 0) {
-    final host = query.substring(0, colonIdx);
-    final port = int.tryParse(query.substring(colonIdx + 1));
-    if (port != null) {
-      return DiscoveredPeer(
-        identity: DeviceIdentity(id: 'direct', name: host, port: port),
-        host: host,
-        lastSeen: DateTime.now(),
-      );
-    }
-  }
+  final direct = _parseDirect(query);
+  if (direct != null) return direct;
   // name or short-id match (case-insensitive substring)
   final q = query.toLowerCase();
   final matches = peers.where((p) {
@@ -86,11 +118,13 @@ void _printProgress(TransferProgress progress) {
 // ── commands ────────────────────────────────────────────────────────────────
 
 Future<void> cmdInfo() async {
-  final identity = await _loadIdentity();
+  final certificate = await _loadCertificate();
+  final identity = await _loadIdentity(certificate);
   final settingsPath = _settingsPath();
   final receiveDir = _receiveDir();
   print('Device name : ${identity.name}');
   print('Device ID   : ${identity.id}');
+  print('Fingerprint : ${certificate.fingerprint}');
   print('Settings    : $settingsPath');
   print('Receive dir : $receiveDir');
 }
@@ -104,7 +138,9 @@ Future<void> cmdScan() async {
   }
   for (var i = 0; i < peers.length; i++) {
     final peer = peers[i];
-    print('  [$i] ${peer.identity.name.padRight(20)} ${peer.host}:${peer.identity.port}  (id: ${peer.identity.shortId})');
+    print(
+      '  [$i] ${peer.identity.name.padRight(20)} ${peer.host}:${peer.identity.port}  (id: ${peer.identity.shortId})',
+    );
   }
   print('Found ${peers.length} peer(s).');
 }
@@ -130,19 +166,8 @@ Future<void> cmdSend(List<String> args) async {
 
   DiscoveredPeer? peer;
 
-  // Try direct host:port resolution first
-  final colonIdx = peerQuery.lastIndexOf(':');
-  if (colonIdx > 0) {
-    final host = peerQuery.substring(0, colonIdx);
-    final port = int.tryParse(peerQuery.substring(colonIdx + 1));
-    if (port != null) {
-      peer = DiscoveredPeer(
-        identity: DeviceIdentity(id: 'direct', name: host, port: port),
-        host: host,
-        lastSeen: DateTime.now(),
-      );
-    }
-  }
+  // Try direct host:port/<fingerprint> resolution first
+  peer = _parseDirect(peerQuery);
 
   if (peer == null) {
     stdout.writeln('Scanning for peers...');
@@ -167,9 +192,12 @@ Future<void> cmdSend(List<String> args) async {
     peer = matches.first;
   }
 
-  stdout.writeln('Found: ${peer.identity.name} (${peer.host}:${peer.identity.port})');
+  stdout.writeln(
+    'Found: ${peer.identity.name} (${peer.host}:${peer.identity.port})',
+  );
 
-  final identity = await _loadIdentity();
+  final certificate = await _loadCertificate();
+  final identity = await _loadIdentity(certificate);
   final session = PairingSession.start(
     local: identity,
     remote: peer.identity,
@@ -177,12 +205,17 @@ Future<void> cmdSend(List<String> args) async {
   );
 
   stdout.writeln('PIN: ${session.pin}  — confirm on the receiver\'s screen');
+  stdout.writeln(
+    'Confirmation code: ${session.confirmationCode}  (must match the receiver)',
+  );
 
   final client = TransferClient();
   var progressPrinted = false;
   try {
     await client.send(
       peerBaseUri: peer.baseUri,
+      peerFingerprint: peer.identity.fingerprint!,
+      localFingerprint: certificate.fingerprint,
       sessionId: session.id,
       pin: session.pin,
       senderName: identity.name,
@@ -202,23 +235,27 @@ Future<void> cmdSend(List<String> args) async {
 }
 
 Future<void> cmdReceive() async {
-  final identity = await _loadIdentity();
+  final certificate = await _loadCertificate();
+  final identity = await _loadIdentity(certificate);
   final receiveDir = Directory(_receiveDir());
 
   final server = LocalShareServer(
     identity: identity,
     receiveDirectory: receiveDir,
+    certificate: certificate,
   );
   final port = await server.start();
   final advertisedIdentity = DeviceIdentity(
     id: identity.id,
     name: identity.name,
     port: port,
+    fingerprint: certificate.fingerprint,
   );
   final advertisement = MdnsAdvertisement(advertisedIdentity);
   await advertisement.start();
 
   stdout.writeln('Listening on port $port, announced as "${identity.name}"');
+  stdout.writeln('Certificate fingerprint: ${certificate.fingerprint}');
   stdout.writeln('Files will be saved to: ${receiveDir.path}');
   stdout.writeln('Press Ctrl+C to stop.\n');
 
@@ -243,14 +280,16 @@ Future<void> cmdReceive() async {
     _printProgress(progress);
     if (progress.totalRatio >= 1.0) {
       stdout.writeln();
-      print('Done! Saved to: ${receiveDir.path}/${progress.sessionId ?? ''}/${progress.fileName}');
+      print(
+        'Done! Saved to: ${receiveDir.path}/${progress.sessionId ?? ''}/${progress.fileName}',
+      );
     }
   });
 
   // Handle pairing requests interactively
   await for (final request in server.onPairingRequest) {
     stdout.write(
-      '\nIncoming from ${request.senderName} — PIN: ${request.pin}\nAccept? [Y/n]: ',
+      '\nIncoming from ${request.senderName} — Code: ${request.confirmationCode}  PIN: ${request.pin}\nAccept? [Y/n]: ',
     );
     final answer = stdin.readLineSync()?.trim().toLowerCase() ?? '';
     if (answer == 'n' || answer == 'no') {
@@ -307,7 +346,7 @@ Usage:
 Commands:
   scan                       Discover peers on the LAN
   info                       Show this device's identity and paths
-  send <peer> <file...>      Send files to a peer (by name, short-id, or host:port)
+  send <peer> <file...>      Send files to a peer (by name, short-id, or host:port/<cert-sha256>)
   receive                    Start receive server and accept incoming transfers
 ''');
 }
