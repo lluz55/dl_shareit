@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:multicast_dns/multicast_dns.dart';
 
 import '../models/device.dart';
+import 'device_certificate.dart';
 
 Future<NetworkInterface?> _findPhysicalInterface() async {
   try {
@@ -13,7 +14,7 @@ Future<NetworkInterface?> _findPhysicalInterface() async {
       includeLinkLocal: false,
       type: InternetAddressType.IPv4,
     );
-    
+
     final virtualPattern = RegExp(
       r'^(docker|vbox|virbr|br-|tun|tap|wg|veth|tailscale|lo|dummy|sdwan|vpn|ppp|ham|zerotier|zt|vmnet|vnic|vboxnet|anyconnect|utun|cni|flannel|kube|rmnet|ccmni|p2p|wlan-p2p)',
       caseSensitive: false,
@@ -61,9 +62,9 @@ class DiscoveryService {
     MDnsClient? client,
     Future<void> Function()? acquireMulticastLock,
     Future<void> Function()? releaseMulticastLock,
-  })  : _client = client,
-        _acquireMulticastLock = acquireMulticastLock,
-        _releaseMulticastLock = releaseMulticastLock;
+  }) : _client = client,
+       _acquireMulticastLock = acquireMulticastLock,
+       _releaseMulticastLock = releaseMulticastLock;
 
   final MDnsClient? _client;
   final Future<void> Function()? _acquireMulticastLock;
@@ -87,17 +88,16 @@ class DiscoveryService {
                 includeLinkLocal: false,
                 type: type,
               );
-              final matches = list.where((i) => i.name == interface.name).toList();
+              final matches = list
+                  .where((i) => i.name == interface.name)
+                  .toList();
               if (matches.isNotEmpty) {
                 return matches;
               }
             } catch (_) {}
             return [interface];
           }
-          return NetworkInterface.list(
-            includeLinkLocal: false,
-            type: type,
-          );
+          return NetworkInterface.list(includeLinkLocal: false, type: type);
         },
       );
       final ptrRecords = client.lookup<PtrResourceRecord>(
@@ -168,12 +168,25 @@ class DiscoveryService {
 
     final id = txt['id'];
     final name = txt['name'];
-    if (id == null || name == null || host == null || port == null) {
+    final fingerprint = txt['fp'];
+    // Peers without a valid certificate fingerprint (protocol < 2) cannot be
+    // reached over pinned TLS and are ignored.
+    if (id == null ||
+        name == null ||
+        host == null ||
+        port == null ||
+        txt['protocol'] != protocolVersion ||
+        !DeviceCertificate.isValidFingerprint(fingerprint)) {
       return;
     }
 
     _peers[id] = DiscoveredPeer(
-      identity: DeviceIdentity(id: id, name: name, port: port),
+      identity: DeviceIdentity(
+        id: id,
+        name: name,
+        port: port,
+        fingerprint: fingerprint,
+      ),
       host: host,
       lastSeen: DateTime.now(),
     );
@@ -189,8 +202,8 @@ class MdnsAdvertisement {
     this.identity, {
     Future<void> Function()? acquireMulticastLock,
     Future<void> Function()? releaseMulticastLock,
-  })  : _acquireMulticastLock = acquireMulticastLock,
-        _releaseMulticastLock = releaseMulticastLock;
+  }) : _acquireMulticastLock = acquireMulticastLock,
+       _releaseMulticastLock = releaseMulticastLock;
 
   final DeviceIdentity identity;
   final Future<void> Function()? _acquireMulticastLock;
@@ -220,7 +233,8 @@ class MdnsAdvertisement {
     }
 
     final interface = await _findPhysicalInterface();
-    _address = interface?.addresses.firstWhere((addr) => !addr.isLoopback) ??
+    _address =
+        interface?.addresses.firstWhere((addr) => !addr.isLoopback) ??
         InternetAddress.loopbackIPv4;
     _hostName = _dnsLabel('${identity.name}-${identity.shortId}');
     _socket = await RawDatagramSocket.bind(
@@ -296,6 +310,7 @@ class MdnsAdvertisement {
         'id=${identity.id}',
         'name=${identity.name}',
         'protocol=$protocolVersion',
+        if (identity.fingerprint != null) 'fp=${identity.fingerprint}',
       ], ttl: _ttl)
       ..a(_qualifiedHostName, address, ttl: _ttl);
     socket.send(packet.build(), _mdnsAddress, _mdnsPort);

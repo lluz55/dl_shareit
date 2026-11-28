@@ -8,17 +8,23 @@ import 'package:path/path.dart' as p;
 
 import '../models/device.dart';
 import '../models/transfer.dart';
+import 'device_certificate.dart';
 
 class IncomingPairingRequest {
   IncomingPairingRequest({
     required this.sessionId,
     required this.pin,
     required this.senderName,
+    required this.confirmationCode,
   });
 
   final String sessionId;
   final String pin;
   final String senderName;
+
+  /// Short code derived from both certificate fingerprints. The sender shows
+  /// the same value; the user must only accept if both match.
+  final String confirmationCode;
   final _completer = Completer<bool>();
 
   void accept() {
@@ -36,6 +42,7 @@ class LocalShareServer {
   LocalShareServer({
     required this.identity,
     required this.receiveDirectory,
+    required this.certificate,
     this.maxUploadBytes = defaultMaxUploadBytes,
   });
 
@@ -57,6 +64,9 @@ class LocalShareServer {
 
   /// Maximum accepted size for a single uploaded file.
   final int maxUploadBytes;
+
+  /// TLS identity served by this device (self-signed, pinned by peers).
+  final DeviceCertificate certificate;
 
   DeviceIdentity identity;
   final Directory receiveDirectory;
@@ -107,7 +117,11 @@ class LocalShareServer {
 
   Future<int> start({int preferredPort = 0}) async {
     await receiveDirectory.create(recursive: true);
-    _server = await HttpServer.bind(InternetAddress.anyIPv4, preferredPort);
+    _server = await HttpServer.bindSecure(
+      InternetAddress.anyIPv4,
+      preferredPort,
+      certificate.serverContext(),
+    );
     _server!.listen(_handleRequest);
     return _server!.port;
   }
@@ -134,7 +148,12 @@ class LocalShareServer {
         return _json(request, {'ok': true});
       }
       if (request.method == 'GET' && request.uri.path == '/identity') {
-        return _json(request, identity.toJson()..['port'] = port);
+        return _json(
+          request,
+          (identity.toJson()
+            ..['port'] = port
+            ..['fp'] = certificate.fingerprint),
+        );
       }
       if (request.method == 'POST' && request.uri.path == '/peers') {
         final body = await utf8.decodeStream(
@@ -145,13 +164,17 @@ class LocalShareServer {
         final id = data['id'];
         final rawName = data['name'];
         final peerPort = data['port'];
+        final peerFp = data['fp'];
         if (id is! String ||
             id.isEmpty ||
             id.length > 128 ||
             rawName is! String ||
             peerPort is! int ||
             peerPort < 1 ||
-            peerPort > 65535) {
+            peerPort > 65535 ||
+            !DeviceCertificate.isValidFingerprint(
+              peerFp is String ? peerFp : null,
+            )) {
           return _fail(request, HttpStatus.badRequest);
         }
         // Never trust a body-supplied host; use the actual remote address.
@@ -168,6 +191,7 @@ class LocalShareServer {
             id: id,
             name: sanitizeName(rawName),
             port: peerPort,
+            fingerprint: peerFp is String ? peerFp : null,
           ),
           host: host,
           lastSeen: DateTime.now(),
@@ -299,6 +323,12 @@ class LocalShareServer {
       }
       _pendingPairings++;
       counted = true;
+      final clientFp = data['clientFp'];
+      if (clientFp is! String ||
+          !DeviceCertificate.isValidFingerprint(clientFp)) {
+        socket.add(jsonEncode({'type': 'refuse'}));
+        return;
+      }
       final senderName = sanitizeName(data['senderName'] as String?);
       // Never log the PIN.
       developer.log('[LocalShareServer] Pairing request from "$senderName"');
@@ -307,6 +337,10 @@ class LocalShareServer {
         sessionId: sessionId,
         pin: pin,
         senderName: senderName,
+        confirmationCode: DeviceCertificate.confirmationCode(
+          certificate.fingerprint,
+          clientFp,
+        ),
       );
       _pairingController.add(request);
 
@@ -337,7 +371,8 @@ class LocalShareServer {
     final root = p.canonicalize(receiveDirectory.absolute.path);
     final sessionPath = p.canonicalize(p.join(root, sessionId));
     final targetPath = p.canonicalize(p.join(sessionPath, base));
-    if (!p.isWithin(root, sessionPath) || !p.isWithin(sessionPath, targetPath)) {
+    if (!p.isWithin(root, sessionPath) ||
+        !p.isWithin(sessionPath, targetPath)) {
       return null;
     }
     return File(targetPath);

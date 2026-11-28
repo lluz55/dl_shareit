@@ -5,6 +5,7 @@ import 'dart:io';
 
 import '../models/device.dart';
 import '../models/transfer.dart';
+import 'device_certificate.dart';
 
 typedef ProgressCallback = void Function(TransferProgress progress);
 
@@ -13,6 +14,8 @@ class TransferClient {
 
   Future<void> send({
     required Uri peerBaseUri,
+    required String peerFingerprint,
+    required String localFingerprint,
     required String sessionId,
     required String pin,
     required String senderName,
@@ -22,12 +25,33 @@ class TransferClient {
   }) async {
     log('[TransferClient] Starting send to $peerBaseUri (Session: $sessionId)');
     try {
-      final token = await _pair(peerBaseUri, sessionId, pin, senderName);
+      final token = await _pair(
+        peerBaseUri,
+        peerFingerprint,
+        localFingerprint,
+        sessionId,
+        pin,
+        senderName,
+      );
       if (text != null && text.isNotEmpty) {
-        await _postText(peerBaseUri, sessionId, text, senderName, token);
+        await _postText(
+          peerBaseUri,
+          peerFingerprint,
+          sessionId,
+          text,
+          senderName,
+          token,
+        );
       }
       if (files.isNotEmpty) {
-        await _upload(peerBaseUri, sessionId, files, token, onProgress);
+        await _upload(
+          peerBaseUri,
+          peerFingerprint,
+          sessionId,
+          files,
+          token,
+          onProgress,
+        );
       }
       log(
         '[TransferClient] Send completed successfully for Session: $sessionId',
@@ -40,19 +64,28 @@ class TransferClient {
 
   Future<String> _pair(
     Uri peerBaseUri,
+    String peerFingerprint,
+    String localFingerprint,
     String sessionId,
     String pin,
     String senderName,
   ) async {
     final wsUri = peerBaseUri.replace(
-      scheme: 'ws',
+      scheme: 'wss',
       path: '/sessions/$sessionId',
     );
     log('[TransferClient] Connecting to WebSocket for pairing: $wsUri');
-    final ws = await WebSocket.connect(wsUri.toString());
+    final pinned = DeviceCertificate.pinnedClient(peerFingerprint);
+    final ws = await WebSocket.connect(wsUri.toString(), customClient: pinned);
     try {
-      log('[TransferClient] Sending pairing PIN: $pin');
-      ws.add(jsonEncode({'type': 'pin', 'pin': pin, 'senderName': senderName}));
+      ws.add(
+        jsonEncode({
+          'type': 'pin',
+          'pin': pin,
+          'senderName': senderName,
+          'clientFp': localFingerprint,
+        }),
+      );
       final raw = await ws.first.timeout(const Duration(seconds: 60));
       final data = jsonDecode(raw as String) as Map<String, dynamic>;
       log('[TransferClient] Received pairing response: ${data['type']}');
@@ -69,17 +102,19 @@ class TransferClient {
       rethrow;
     } finally {
       await ws.close();
+      pinned.close(force: true);
     }
   }
 
   Future<void> _postText(
     Uri peerBaseUri,
+    String peerFingerprint,
     String sessionId,
     String text,
     String senderName,
     String token,
   ) async {
-    final client = HttpClient();
+    final client = DeviceCertificate.pinnedClient(peerFingerprint);
     try {
       final uri = peerBaseUri.replace(path: '/sessions/$sessionId/text');
       log('[TransferClient] Posting text to $uri (${text.length} chars)');
@@ -104,6 +139,7 @@ class TransferClient {
 
   Future<void> _upload(
     Uri peerBaseUri,
+    String peerFingerprint,
     String sessionId,
     List<TransferFile> files,
     String token,
@@ -111,7 +147,7 @@ class TransferClient {
   ) async {
     final totalBytes = files.fold<int>(0, (sum, file) => sum + file.size);
     var totalSent = 0;
-    final client = HttpClient();
+    final client = DeviceCertificate.pinnedClient(peerFingerprint);
 
     log(
       '[TransferClient] Starting upload of ${files.length} files ($totalBytes bytes total)',
@@ -235,10 +271,11 @@ class TransferClient {
 
   Future<void> announce({
     required Uri peerBaseUri,
+    required String peerFingerprint,
     required DeviceIdentity localIdentity,
     String? localHost,
   }) async {
-    final client = HttpClient();
+    final client = DeviceCertificate.pinnedClient(peerFingerprint);
     try {
       final uri = peerBaseUri.replace(path: '/peers');
       log('[TransferClient] Announcing local identity to $uri');

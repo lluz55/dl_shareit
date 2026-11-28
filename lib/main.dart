@@ -13,6 +13,7 @@ import 'models/device.dart';
 import 'models/session.dart';
 import 'models/transfer.dart';
 import 'services/discovery_service.dart';
+import 'services/device_certificate.dart';
 import 'services/file_picker_service.dart';
 import 'services/first_run_store.dart';
 import 'services/history_service.dart';
@@ -129,19 +130,19 @@ class _ShareItAppState extends State<ShareItApp> {
 
             final lightColorScheme =
                 (lightDynamic != null && _themeEngine.useDynamicColor)
-                    ? lightDynamic
-                    : ColorScheme.fromSeed(
-                        seedColor: preset.lightSeed,
-                        brightness: Brightness.light,
-                      );
+                ? lightDynamic
+                : ColorScheme.fromSeed(
+                    seedColor: preset.lightSeed,
+                    brightness: Brightness.light,
+                  );
 
             final darkColorScheme =
                 (darkDynamic != null && _themeEngine.useDynamicColor)
-                    ? darkDynamic
-                    : ColorScheme.fromSeed(
-                        seedColor: preset.darkSeed,
-                        brightness: Brightness.dark,
-                      );
+                ? darkDynamic
+                : ColorScheme.fromSeed(
+                    seedColor: preset.darkSeed,
+                    brightness: Brightness.dark,
+                  );
 
             return MaterialApp(
               title: 'DL ShareIt',
@@ -151,8 +152,9 @@ class _ShareItAppState extends State<ShareItApp> {
                 useMaterial3: true,
                 bottomSheetTheme: const BottomSheetThemeData(
                   shape: RoundedRectangleBorder(
-                    borderRadius:
-                        BorderRadius.vertical(top: Radius.circular(28)),
+                    borderRadius: BorderRadius.vertical(
+                      top: Radius.circular(28),
+                    ),
                   ),
                 ),
               ),
@@ -161,8 +163,9 @@ class _ShareItAppState extends State<ShareItApp> {
                 useMaterial3: true,
                 bottomSheetTheme: const BottomSheetThemeData(
                   shape: RoundedRectangleBorder(
-                    borderRadius:
-                        BorderRadius.vertical(top: Radius.circular(28)),
+                    borderRadius: BorderRadius.vertical(
+                      top: Radius.circular(28),
+                    ),
                   ),
                 ),
               ),
@@ -195,6 +198,7 @@ class HomeScreen extends StatefulWidget {
 
 class _HomeScreenState extends State<HomeScreen> {
   late DeviceIdentity _identity;
+  late DeviceCertificate _certificate;
   LocalShareServer? _server;
   static const _networkChannel = MethodChannel('dl_shareit/network');
   final _discovery = DiscoveryService(
@@ -248,7 +252,16 @@ class _HomeScreenState extends State<HomeScreen> {
     final fallbackDeviceName = Platform.localHostname.isEmpty
         ? 'DL ShareIt'
         : Platform.localHostname;
-    _identity = DeviceIdentity.local(name: fallbackDeviceName, port: 0);
+    _certificate = Platform.environment.containsKey('FLUTTER_TEST')
+        ? DeviceCertificate.generate()
+        : await DeviceCertificateStore(
+            await getApplicationSupportDirectory(),
+          ).loadOrCreate();
+    _identity = DeviceIdentity.local(
+      name: fallbackDeviceName,
+      port: 0,
+      fingerprint: _certificate.fingerprint,
+    );
     final settings = await _settingsStore.readSettings();
     if (!mounted) return;
     final savedDeviceName = (settings['deviceName'] as String?)?.trim();
@@ -257,6 +270,7 @@ class _HomeScreenState extends State<HomeScreen> {
         id: _identity.id,
         name: savedDeviceName,
         port: _identity.port,
+        fingerprint: _certificate.fingerprint,
       );
     }
 
@@ -264,6 +278,7 @@ class _HomeScreenState extends State<HomeScreen> {
       _server = LocalShareServer(
         identity: _identity,
         receiveDirectory: Directory.systemTemp,
+        certificate: _certificate,
       );
       _receiveDirPath = Directory.systemTemp.path;
       _status = 'Listening on port 4000';
@@ -278,6 +293,7 @@ class _HomeScreenState extends State<HomeScreen> {
     _server = LocalShareServer(
       identity: _identity,
       receiveDirectory: receiveDir,
+      certificate: _certificate,
     );
     try {
       final port = await _server!.start();
@@ -285,6 +301,7 @@ class _HomeScreenState extends State<HomeScreen> {
         id: _identity.id,
         name: _identity.name,
         port: port,
+        fingerprint: _certificate.fingerprint,
       );
       _advertisement = MdnsAdvertisement(
         _identity,
@@ -519,7 +536,10 @@ class _HomeScreenState extends State<HomeScreen> {
           builder: (context) => AlertDialog(
             title: Text('Transfer from ${request.senderName}'),
             content: Text(
-              'PIN ${request.pin}\n\nVerify this matches the sender\'s PIN.',
+              'Confirmation code: ${request.confirmationCode}\n'
+              'PIN: ${request.pin}\n\n'
+              'Accept only if both match the sender\'s screen. A different '
+              'code means someone may be intercepting the connection.',
             ),
             actions: [
               TextButton(
@@ -628,6 +648,7 @@ class _HomeScreenState extends State<HomeScreen> {
       id: _identity.id,
       name: trimmed,
       port: _identity.port,
+      fingerprint: _certificate.fingerprint,
     );
     setState(() {
       _identity = updated;
@@ -797,6 +818,7 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       await _transferClient.announce(
         peerBaseUri: peer.baseUri,
+        peerFingerprint: peer.identity.fingerprint!,
         localIdentity: _identity,
       );
     } catch (e) {
@@ -901,6 +923,8 @@ class _HomeScreenState extends State<HomeScreen> {
     try {
       await _transferClient.send(
         peerBaseUri: peer.baseUri,
+        peerFingerprint: peer.identity.fingerprint!,
+        localFingerprint: _certificate.fingerprint,
         sessionId: session.id,
         pin: session.pin,
         senderName: _identity.name,
@@ -967,7 +991,9 @@ class _HomeScreenState extends State<HomeScreen> {
                         Expanded(child: Text(peer.identity.name)),
                         const SizedBox(width: 16),
                         Text(
+                          'Code ${sessions[peer.identity.id]!.confirmationCode ?? '?'}\n'
                           'PIN ${sessions[peer.identity.id]!.pin}',
+                          textAlign: TextAlign.end,
                           style: const TextStyle(
                             fontFamily: 'monospace',
                             fontWeight: FontWeight.bold,
@@ -1514,12 +1540,13 @@ class _HomeScreenState extends State<HomeScreen> {
         onPressed: _busy
             ? null
             : (_selectedPeerIds.isNotEmpty &&
-                    (_files.isNotEmpty ||
-                        _textController.text.trim().isNotEmpty)
-                ? _sendToSelected
-                : _scan),
+                      (_files.isNotEmpty ||
+                          _textController.text.trim().isNotEmpty)
+                  ? _sendToSelected
+                  : _scan),
         isScanning: _isScanning,
-        isSendMode: !_busy &&
+        isSendMode:
+            !_busy &&
             _selectedPeerIds.isNotEmpty &&
             (_files.isNotEmpty || _textController.text.trim().isNotEmpty),
         sendCount: _selectedPeerIds.length,
@@ -1729,7 +1756,10 @@ class _RecentTransfersSection extends StatelessWidget {
           ),
           const SizedBox(height: 12),
           SizedBox(
-            height: (MediaQuery.sizeOf(context).height * 0.35).clamp(180.0, double.infinity),
+            height: (MediaQuery.sizeOf(context).height * 0.35).clamp(
+              180.0,
+              double.infinity,
+            ),
             child: sessions.isEmpty
                 ? Center(
                     child: Text(
@@ -3283,10 +3313,8 @@ class _SettingsBottomSheetState extends State<_SettingsBottomSheet> {
                       Expanded(
                         child: Text(
                           'Configurações',
-                          style:
-                              Theme.of(context).textTheme.titleLarge?.copyWith(
-                                fontWeight: FontWeight.bold,
-                              ),
+                          style: Theme.of(context).textTheme.titleLarge
+                              ?.copyWith(fontWeight: FontWeight.bold),
                         ),
                       ),
                       IconButton(
@@ -3382,7 +3410,8 @@ class _SettingsBottomSheetState extends State<_SettingsBottomSheet> {
                                 height: 44,
                                 decoration: BoxDecoration(
                                   shape: BoxShape.circle,
-                                  color: Theme.of(context).brightness ==
+                                  color:
+                                      Theme.of(context).brightness ==
                                           Brightness.dark
                                       ? preset.darkSeed
                                       : preset.lightSeed,
