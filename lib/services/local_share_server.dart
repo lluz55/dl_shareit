@@ -33,17 +33,39 @@ class IncomingPairingRequest {
 }
 
 class LocalShareServer {
-  LocalShareServer({required this.identity, required this.receiveDirectory});
+  LocalShareServer({
+    required this.identity,
+    required this.receiveDirectory,
+    this.maxUploadBytes = defaultMaxUploadBytes,
+  });
 
   static const sessionTokenHeader = 'x-session-token';
   static const totalBytesHeader = 'x-total-bytes';
   static const totalSentBeforeHeader = 'x-total-sent-before';
+
+  static const defaultMaxUploadBytes = 4 * 1024 * 1024 * 1024;
+  static const maxPendingPairings = 3;
+  static const maxKnownPeers = 256;
+  static const maxSenderNameLength = 64;
+  static const maxTextBytes = 1024 * 1024;
+  static const maxPairingAttemptsPerWindow = 5;
+  static const pairingWindow = Duration(minutes: 1);
+  static final _sessionIdPattern = RegExp(r'^[A-Za-z0-9_-]{8,64}$');
+  static final _unsafeNameChars = RegExp(
+    r'[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]',
+  );
+
+  /// Maximum accepted size for a single uploaded file.
+  final int maxUploadBytes;
 
   DeviceIdentity identity;
   final Directory receiveDirectory;
   HttpServer? _server;
   final _sessionSockets = <String, WebSocket>{};
   final _sessionTokens = <String, String>{};
+  final _knownPeerIds = <String>{};
+  final _pairingAttempts = <String, List<DateTime>>{};
+  var _pendingPairings = 0;
   final _pairingController =
       StreamController<IncomingPairingRequest>.broadcast();
   final _textController = StreamController<ReceivedText>.broadcast();
@@ -61,6 +83,28 @@ class LocalShareServer {
 
   int get port => _server?.port ?? identity.port;
 
+  static bool isValidSessionId(String id) => _sessionIdPattern.hasMatch(id);
+
+  /// Strips control/bidi characters and truncates a peer-supplied name.
+  static String sanitizeName(String? raw, {String fallback = 'Unknown'}) {
+    final cleaned = (raw ?? '').replaceAll(_unsafeNameChars, '').trim();
+    if (cleaned.isEmpty) return fallback;
+    return cleaned.length > maxSenderNameLength
+        ? cleaned.substring(0, maxSenderNameLength)
+        : cleaned;
+  }
+
+  /// Constant-time string comparison (time independent of match position).
+  static bool constantTimeEquals(String a, String b) {
+    final x = utf8.encode(a);
+    final y = utf8.encode(b);
+    var diff = x.length ^ y.length;
+    for (var i = 0; i < x.length; i++) {
+      diff |= x[i] ^ (i < y.length ? y[i] : 0);
+    }
+    return diff == 0;
+  }
+
   Future<int> start({int preferredPort = 0}) async {
     await receiveDirectory.create(recursive: true);
     _server = await HttpServer.bind(InternetAddress.anyIPv4, preferredPort);
@@ -74,6 +118,8 @@ class LocalShareServer {
     }
     _sessionSockets.clear();
     _sessionTokens.clear();
+    _knownPeerIds.clear();
+    _pairingAttempts.clear();
     await _server?.close(force: true);
     _server = null;
     await _pairingController.close();
@@ -91,18 +137,38 @@ class LocalShareServer {
         return _json(request, identity.toJson()..['port'] = port);
       }
       if (request.method == 'POST' && request.uri.path == '/peers') {
-        final body = await utf8.decodeStream(request);
+        final body = await utf8.decodeStream(
+          request.timeout(const Duration(seconds: 5)),
+        );
+        if (body.length > 4096) return _fail(request, HttpStatus.badRequest);
         final data = jsonDecode(body) as Map<String, dynamic>;
-        final id = data['id'] as String;
-        final name = data['name'] as String;
-        final port = data['port'] as int;
-        final host =
-            data['host'] as String? ??
-            request.connectionInfo?.remoteAddress.address ??
-            '127.0.0.1';
+        final id = data['id'];
+        final rawName = data['name'];
+        final peerPort = data['port'];
+        if (id is! String ||
+            id.isEmpty ||
+            id.length > 128 ||
+            rawName is! String ||
+            peerPort is! int ||
+            peerPort < 1 ||
+            peerPort > 65535) {
+          return _fail(request, HttpStatus.badRequest);
+        }
+        // Never trust a body-supplied host; use the actual remote address.
+        final host = request.connectionInfo?.remoteAddress.address;
+        if (host == null) return _fail(request, HttpStatus.badRequest);
+        if (!_knownPeerIds.contains(id) &&
+            _knownPeerIds.length >= maxKnownPeers) {
+          return _fail(request, HttpStatus.tooManyRequests);
+        }
+        _knownPeerIds.add(id);
 
         final peer = DiscoveredPeer(
-          identity: DeviceIdentity(id: id, name: name, port: port),
+          identity: DeviceIdentity(
+            id: id,
+            name: sanitizeName(rawName),
+            port: peerPort,
+          ),
           host: host,
           lastSeen: DateTime.now(),
         );
@@ -113,6 +179,9 @@ class LocalShareServer {
           request.uri.pathSegments.length == 3 &&
           request.uri.pathSegments.first == 'sessions' &&
           request.uri.pathSegments[2] == 'files') {
+        if (!isValidSessionId(request.uri.pathSegments[1])) {
+          return _fail(request, HttpStatus.badRequest);
+        }
         if (!_isAuthorized(request, request.uri.pathSegments[1])) {
           return _unauthorized(request);
         }
@@ -125,6 +194,15 @@ class LocalShareServer {
           request.uri.pathSegments.first == 'sessions' &&
           WebSocketTransformer.isUpgradeRequest(request)) {
         final sessionId = request.uri.pathSegments[1];
+        if (!isValidSessionId(sessionId)) {
+          return _fail(request, HttpStatus.badRequest);
+        }
+        if (_sessionSockets.containsKey(sessionId)) {
+          return _fail(request, HttpStatus.conflict);
+        }
+        if (!_allowPairingAttempt(request)) {
+          return _fail(request, HttpStatus.tooManyRequests);
+        }
         developer.log(
           '[LocalShareServer] Upgrading WebSocket request for Session: $sessionId',
         );
@@ -136,7 +214,9 @@ class LocalShareServer {
             developer.log(
               '[LocalShareServer] WebSocket closed for Session: $sessionId',
             );
-            _sessionSockets.remove(sessionId);
+            if (identical(_sessionSockets[sessionId], socket)) {
+              _sessionSockets.remove(sessionId);
+            }
           },
         );
         return;
@@ -146,6 +226,9 @@ class LocalShareServer {
           request.uri.pathSegments.first == 'sessions') {
         final sessionId = request.uri.pathSegments[1];
         final action = request.uri.pathSegments[2];
+        if (!isValidSessionId(sessionId)) {
+          return _fail(request, HttpStatus.badRequest);
+        }
         developer.log(
           '[LocalShareServer] Session action request: $action for Session: $sessionId',
         );
@@ -166,9 +249,25 @@ class LocalShareServer {
       developer.log(
         '[LocalShareServer] Error in _handleRequest: $error\n$stack',
       );
-      request.response.statusCode = HttpStatus.internalServerError;
-      await _json(request, {'error': error.toString()});
+      try {
+        await _fail(request, HttpStatus.internalServerError);
+      } catch (_) {}
     }
+  }
+
+  bool _allowPairingAttempt(HttpRequest request) {
+    final ip = request.connectionInfo?.remoteAddress.address ?? 'unknown';
+    final now = DateTime.now();
+    final attempts = (_pairingAttempts[ip] ??= [])
+      ..removeWhere((t) => now.difference(t) > pairingWindow);
+    if (attempts.length >= maxPairingAttemptsPerWindow) return false;
+    attempts.add(now);
+    if (_pairingAttempts.length > 1024) {
+      _pairingAttempts.removeWhere(
+        (_, v) => v.every((t) => now.difference(t) > pairingWindow),
+      );
+    }
+    return true;
   }
 
   Future<void> _handlePairingMessage(
@@ -177,8 +276,9 @@ class LocalShareServer {
     dynamic message,
   ) async {
     developer.log(
-      '[LocalShareServer] Received WebSocket message on Session $sessionId: $message',
+      '[LocalShareServer] Received WebSocket message on Session $sessionId',
     );
+    var counted = false;
     try {
       final data = jsonDecode(message as String) as Map<String, dynamic>;
       if (data['type'] != 'pin') {
@@ -188,11 +288,20 @@ class LocalShareServer {
         return;
       }
 
-      final pin = data['pin'] as String;
-      final senderName = data['senderName'] as String? ?? 'Unknown';
-      developer.log(
-        '[LocalShareServer] Pairing request: sender="$senderName", pin="$pin"',
-      );
+      final pin = data['pin'];
+      if (pin is! String || pin.isEmpty || pin.length > 16) {
+        socket.add(jsonEncode({'type': 'refuse'}));
+        return;
+      }
+      if (_pendingPairings >= maxPendingPairings) {
+        socket.add(jsonEncode({'type': 'refuse'}));
+        return;
+      }
+      _pendingPairings++;
+      counted = true;
+      final senderName = sanitizeName(data['senderName'] as String?);
+      // Never log the PIN.
+      developer.log('[LocalShareServer] Pairing request from "$senderName"');
 
       final request = IncomingPairingRequest(
         sessionId: sessionId,
@@ -212,9 +321,26 @@ class LocalShareServer {
         socket.add(jsonEncode({'type': 'refuse'}));
       }
     } catch (e) {
-      developer.log('[LocalShareServer] Pairing error: $e');
+      developer.log('[LocalShareServer] Pairing error: ${e.runtimeType}');
       socket.add(jsonEncode({'type': 'refuse'}));
+    } finally {
+      if (counted) _pendingPairings--;
     }
+  }
+
+  /// Resolves the destination for [fileName] inside the session directory, or
+  /// null if the session id or resulting path would escape [receiveDirectory].
+  File? _safeTarget(String sessionId, String fileName) {
+    if (!isValidSessionId(sessionId)) return null;
+    final base = p.basename(fileName);
+    if (base.isEmpty || base == '.' || base == '..') return null;
+    final root = p.canonicalize(receiveDirectory.absolute.path);
+    final sessionPath = p.canonicalize(p.join(root, sessionId));
+    final targetPath = p.canonicalize(p.join(sessionPath, base));
+    if (!p.isWithin(root, sessionPath) || !p.isWithin(sessionPath, targetPath)) {
+      return null;
+    }
+    return File(targetPath);
   }
 
   Future<void> _receiveFile(HttpRequest request, String sessionId) async {
@@ -227,11 +353,13 @@ class LocalShareServer {
       developer.log(
         '[LocalShareServer] File upload rejected: missing file name',
       );
-      request.response.statusCode = HttpStatus.badRequest;
-      return _json(request, {'error': 'missing file name'});
+      return _fail(request, HttpStatus.badRequest);
     }
     final fileSize =
         int.tryParse(sizeStr ?? '') ?? request.headers.contentLength;
+    if (fileSize < 0 || fileSize > maxUploadBytes) {
+      return _fail(request, HttpStatus.requestEntityTooLarge);
+    }
     final contentRange = request.headers.value(HttpHeaders.contentRangeHeader);
     final rangeStart = _contentRangeStart(contentRange) ?? 0;
     final totalBytes =
@@ -240,9 +368,9 @@ class LocalShareServer {
         int.tryParse(request.headers.value(totalSentBeforeHeader) ?? '') ??
         rangeStart;
 
-    final sessionDir = Directory(p.join(receiveDirectory.path, sessionId));
-    await sessionDir.create(recursive: true);
-    final target = File(p.join(sessionDir.path, p.basename(fileName)));
+    final target = _safeTarget(sessionId, fileName);
+    if (target == null) return _fail(request, HttpStatus.badRequest);
+    await target.parent.create(recursive: true);
     final part = File('${target.path}.part');
     final existingPartBytes = await part.exists() ? await part.length() : 0;
     if (rangeStart != existingPartBytes) {
@@ -277,6 +405,11 @@ class LocalShareServer {
     try {
       await for (final chunk in request) {
         bytes += chunk.length;
+        if (bytes > maxUploadBytes) {
+          await sink.close();
+          if (await part.exists()) await part.delete();
+          return _fail(request, HttpStatus.requestEntityTooLarge);
+        }
         totalSent += chunk.length;
         sink.add(chunk);
         _progressController.add(
@@ -305,7 +438,9 @@ class LocalShareServer {
         'path': target.path,
       });
     } catch (e) {
-      developer.log('[LocalShareServer] Error while writing file: $e');
+      developer.log(
+        '[LocalShareServer] Error while writing file: ${e.runtimeType}',
+      );
       await sink.close();
       rethrow;
     }
@@ -314,12 +449,11 @@ class LocalShareServer {
   Future<void> _fileStatus(HttpRequest request, String sessionId) async {
     final fileName = request.uri.queryParameters['name'];
     if (fileName == null || fileName.trim().isEmpty) {
-      request.response.statusCode = HttpStatus.badRequest;
-      return _json(request, {'error': 'missing file name'});
+      return _fail(request, HttpStatus.badRequest);
     }
 
-    final sessionDir = Directory(p.join(receiveDirectory.path, sessionId));
-    final target = File(p.join(sessionDir.path, p.basename(fileName)));
+    final target = _safeTarget(sessionId, fileName);
+    if (target == null) return _fail(request, HttpStatus.badRequest);
     final part = File('${target.path}.part');
     final complete = await target.exists();
     final receivedBytes = complete
@@ -346,9 +480,19 @@ class LocalShareServer {
   }
 
   Future<void> _receiveText(HttpRequest request, String sessionId) async {
-    final senderName = request.headers.value('x-sender-name') ?? 'Unknown';
+    final senderName = sanitizeName(request.headers.value('x-sender-name'));
     developer.log('[LocalShareServer] Incoming text upload from "$senderName"');
-    final body = await utf8.decodeStream(request);
+    if (request.headers.contentLength > maxTextBytes) {
+      return _fail(request, HttpStatus.requestEntityTooLarge);
+    }
+    final bodyBytes = <int>[];
+    await for (final chunk in request) {
+      bodyBytes.addAll(chunk);
+      if (bodyBytes.length > maxTextBytes) {
+        return _fail(request, HttpStatus.requestEntityTooLarge);
+      }
+    }
+    final body = utf8.decode(bodyBytes, allowMalformed: true);
     developer.log(
       '[LocalShareServer] Text body received (${body.length} chars)',
     );
@@ -361,12 +505,19 @@ class LocalShareServer {
   bool _isAuthorized(HttpRequest request, String sessionId) {
     final expected = _sessionTokens[sessionId];
     if (expected == null) return false;
-    return request.headers.value(sessionTokenHeader) == expected;
+    final provided = request.headers.value(sessionTokenHeader);
+    if (provided == null) return false;
+    return constantTimeEquals(provided, expected);
   }
 
   Future<void> _unauthorized(HttpRequest request) async {
     request.response.statusCode = HttpStatus.unauthorized;
     await _json(request, {'error': 'invalid session token'});
+  }
+
+  Future<void> _fail(HttpRequest request, int status) async {
+    request.response.statusCode = status;
+    await _json(request, {'error': 'request failed'});
   }
 
   String _newSessionToken() {

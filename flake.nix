@@ -34,8 +34,45 @@
       gsettingsSchemaPath = pkgs.lib.concatMapStringsSep ":" (pkg:
         "${pkg}/share/gsettings-schemas/${pkg.name}"
       ) gsettingsSchemaPackages;
+
+      dl_shareit = pkgs.stdenv.mkDerivation {
+        pname = "dl_shareit";
+        version = "1.0.1";
+
+        src = ./dl_shareit-linux-x64.tar.gz;
+
+        # The tarball extracts to multiple top-level entries (no single dir)
+        sourceRoot = ".";
+
+        nativeBuildInputs = [ pkgs.makeWrapper ];
+
+        dontBuild = true;
+
+        installPhase = ''
+          runHook preInstall
+
+          mkdir -p $out/share/dl_shareit $out/bin
+          cp -r . $out/share/dl_shareit/
+          chmod +x $out/share/dl_shareit/dl_shareit
+
+          makeWrapper $out/share/dl_shareit/dl_shareit $out/bin/dl_shareit \
+            --prefix XDG_DATA_DIRS : "${gsettingsSchemaPath}"
+
+          runHook postInstall
+        '';
+
+        meta.mainProgram = "dl_shareit";
+      };
     in {
-      packages.${system}.android-sdk = android-sdk;
+      packages.${system} = {
+        default = dl_shareit;
+        inherit dl_shareit android-sdk;
+      };
+
+      apps.${system}.default = {
+        type = "app";
+        program = "${dl_shareit}/bin/dl_shareit";
+      };
 
       devShells.${system}.default = pkgs.mkShell {
         packages = with pkgs; [

@@ -4,6 +4,7 @@ import 'dart:developer';
 import 'package:flutter/material.dart';
 import 'package:dynamic_color/dynamic_color.dart';
 import 'package:flutter/services.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 import 'package:open_filex/open_filex.dart';
 import 'package:path/path.dart' as p;
 import 'package:path_provider/path_provider.dart';
@@ -19,6 +20,7 @@ import 'services/local_share_server.dart'
     show LocalShareServer, IncomingPairingRequest;
 import 'services/transfer_client.dart';
 import 'services/settings_store.dart';
+import 'services/theme_engine.dart';
 
 class AppThemePreset {
   final String id;
@@ -93,135 +95,84 @@ class ShareItApp extends StatefulWidget {
 }
 
 class _ShareItAppState extends State<ShareItApp> {
-  var _themeMode = ThemeMode.system;
-  var _useDynamicColor = true;
-  var _colorTheme = 'indigo';
-  final _settingsStore = SettingsStore(
-    resolveAppSupportDir: () async =>
-        (await getApplicationSupportDirectory()).path,
-  );
+  late final ThemeEngine _themeEngine;
 
   @override
   void initState() {
     super.initState();
-    _loadSettings();
-  }
-
-  Future<void> _loadSettings() async {
-    final settings = await _settingsStore.readSettings();
-    final themeModeStr = settings['themeMode'] as String?;
-    final useDynamicColorVal = settings['useDynamicColor'] as bool?;
-    final colorThemeVal = settings['colorTheme'] as String?;
-    if (mounted) {
-      setState(() {
-        if (themeModeStr != null) {
-          _themeMode = ThemeMode.values.firstWhere(
-            (e) => e.name == themeModeStr,
-            orElse: () => ThemeMode.system,
-          );
-        }
-        if (useDynamicColorVal != null) {
-          _useDynamicColor = useDynamicColorVal;
-        }
-        if (colorThemeVal != null) {
-          _colorTheme = colorThemeVal;
-        }
-      });
-    }
-  }
-
-  void _toggleTheme(bool isCurrentlyDark) {
-    _setThemeMode(isCurrentlyDark ? ThemeMode.light : ThemeMode.dark);
-  }
-
-  void _setThemeMode(ThemeMode mode) {
-    setState(() {
-      _themeMode = mode;
-    });
-    _settingsStore.saveSettings(
-      themeMode: _themeMode.name,
-      useDynamicColor: _useDynamicColor,
-      colorTheme: _colorTheme,
+    _themeEngine = ThemeEngine(
+      SettingsStore(
+        resolveAppSupportDir: () async =>
+            (await getApplicationSupportDirectory()).path,
+      ),
     );
+    _themeEngine.loadSettings();
   }
 
-  void _toggleDynamicColor() {
-    setState(() {
-      _useDynamicColor = !_useDynamicColor;
-      _settingsStore.saveSettings(
-        themeMode: _themeMode.name,
-        useDynamicColor: _useDynamicColor,
-        colorTheme: _colorTheme,
-      );
-    });
-  }
-
-  void _setColorTheme(String colorTheme) {
-    setState(() {
-      _colorTheme = colorTheme;
-      _settingsStore.saveSettings(
-        themeMode: _themeMode.name,
-        useDynamicColor: _useDynamicColor,
-        colorTheme: _colorTheme,
-      );
-    });
+  @override
+  void dispose() {
+    _themeEngine.dispose();
+    super.dispose();
   }
 
   @override
   Widget build(BuildContext context) {
-    return DynamicColorBuilder(
-      builder: (ColorScheme? lightDynamic, ColorScheme? darkDynamic) {
-        final preset = appThemePresets.firstWhere(
-          (p) => p.id == _colorTheme,
-          orElse: () => appThemePresets.first,
-        );
+    return ListenableBuilder(
+      listenable: _themeEngine,
+      builder: (context, _) {
+        return DynamicColorBuilder(
+          builder: (ColorScheme? lightDynamic, ColorScheme? darkDynamic) {
+            final preset = appThemePresets.firstWhere(
+              (p) => p.id == _themeEngine.colorTheme,
+              orElse: () => appThemePresets.first,
+            );
 
-        final lightColorScheme = (lightDynamic != null && _useDynamicColor)
-            ? lightDynamic
-            : ColorScheme.fromSeed(
-                seedColor: preset.lightSeed,
-                brightness: Brightness.light,
-              );
+            final lightColorScheme =
+                (lightDynamic != null && _themeEngine.useDynamicColor)
+                    ? lightDynamic
+                    : ColorScheme.fromSeed(
+                        seedColor: preset.lightSeed,
+                        brightness: Brightness.light,
+                      );
 
-        final darkColorScheme = (darkDynamic != null && _useDynamicColor)
-            ? darkDynamic
-            : ColorScheme.fromSeed(
-                seedColor: preset.darkSeed,
-                brightness: Brightness.dark,
-              );
+            final darkColorScheme =
+                (darkDynamic != null && _themeEngine.useDynamicColor)
+                    ? darkDynamic
+                    : ColorScheme.fromSeed(
+                        seedColor: preset.darkSeed,
+                        brightness: Brightness.dark,
+                      );
 
-        return MaterialApp(
-          title: 'DL ShareIt',
-          debugShowCheckedModeBanner: false,
-          theme: ThemeData(
-            colorScheme: lightColorScheme,
-            useMaterial3: true,
-            bottomSheetTheme: const BottomSheetThemeData(
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+            return MaterialApp(
+              title: 'DL ShareIt',
+              debugShowCheckedModeBanner: false,
+              theme: ThemeData(
+                colorScheme: lightColorScheme,
+                useMaterial3: true,
+                bottomSheetTheme: const BottomSheetThemeData(
+                  shape: RoundedRectangleBorder(
+                    borderRadius:
+                        BorderRadius.vertical(top: Radius.circular(28)),
+                  ),
+                ),
               ),
-            ),
-          ),
-          darkTheme: ThemeData(
-            colorScheme: darkColorScheme,
-            useMaterial3: true,
-            bottomSheetTheme: const BottomSheetThemeData(
-              shape: RoundedRectangleBorder(
-                borderRadius: BorderRadius.vertical(top: Radius.circular(28)),
+              darkTheme: ThemeData(
+                colorScheme: darkColorScheme,
+                useMaterial3: true,
+                bottomSheetTheme: const BottomSheetThemeData(
+                  shape: RoundedRectangleBorder(
+                    borderRadius:
+                        BorderRadius.vertical(top: Radius.circular(28)),
+                  ),
+                ),
               ),
-            ),
-          ),
-          themeMode: _themeMode,
-          home: HomeScreen(
-            themeMode: _themeMode,
-            onToggleTheme: _toggleTheme,
-            onThemeModeChanged: _setThemeMode,
-            useDynamicColor: _useDynamicColor,
-            onToggleDynamicColor: _toggleDynamicColor,
-            colorTheme: _colorTheme,
-            onColorThemeChanged: _setColorTheme,
-            initialHasScanned: widget.initialHasScanned,
-          ),
+              themeMode: _themeEngine.themeMode,
+              home: HomeScreen(
+                themeEngine: _themeEngine,
+                initialHasScanned: widget.initialHasScanned,
+              ),
+            );
+          },
         );
       },
     );
@@ -231,23 +182,11 @@ class _ShareItAppState extends State<ShareItApp> {
 class HomeScreen extends StatefulWidget {
   const HomeScreen({
     super.key,
-    required this.themeMode,
-    required this.onToggleTheme,
-    required this.onThemeModeChanged,
-    required this.useDynamicColor,
-    required this.onToggleDynamicColor,
-    required this.colorTheme,
-    required this.onColorThemeChanged,
+    required this.themeEngine,
     this.initialHasScanned = false,
   });
 
-  final ThemeMode themeMode;
-  final ValueChanged<bool> onToggleTheme;
-  final ValueChanged<ThemeMode> onThemeModeChanged;
-  final bool useDynamicColor;
-  final VoidCallback onToggleDynamicColor;
-  final String colorTheme;
-  final ValueChanged<String> onColorThemeChanged;
+  final ThemeEngine themeEngine;
   final bool initialHasScanned;
 
   @override
@@ -713,15 +652,10 @@ class _HomeScreenState extends State<HomeScreen> {
     _showBottomSheet(
       context,
       _SettingsBottomSheet(
-        themeMode: widget.themeMode,
-        useDynamicColor: widget.useDynamicColor,
-        colorTheme: widget.colorTheme,
+        themeEngine: widget.themeEngine,
         selectedFilesCount: _files.length,
         messagesCount: _messageQueue.length,
         transfersCount: _sessions.length,
-        onThemeModeChanged: widget.onThemeModeChanged,
-        onToggleDynamicColor: widget.onToggleDynamicColor,
-        onColorThemeChanged: widget.onColorThemeChanged,
         onClearSelectedFiles: _files.isEmpty ? null : _clearSelectedFiles,
         onClearMessages: _messageQueue.isEmpty
             ? null
@@ -1795,7 +1729,7 @@ class _RecentTransfersSection extends StatelessWidget {
           ),
           const SizedBox(height: 12),
           SizedBox(
-            height: (MediaQuery.sizeOf(context).height * 0.35).clamp(180.0, 450.0),
+            height: (MediaQuery.sizeOf(context).height * 0.35).clamp(180.0, double.infinity),
             child: sessions.isEmpty
                 ? Center(
                     child: Text(
@@ -3288,30 +3222,20 @@ class _AnimatedScanFABState extends State<AnimatedScanFAB>
 
 class _SettingsBottomSheet extends StatefulWidget {
   const _SettingsBottomSheet({
-    required this.themeMode,
-    required this.useDynamicColor,
-    required this.colorTheme,
+    required this.themeEngine,
     required this.selectedFilesCount,
     required this.messagesCount,
     required this.transfersCount,
-    required this.onThemeModeChanged,
-    required this.onToggleDynamicColor,
-    required this.onColorThemeChanged,
     required this.onClearSelectedFiles,
     required this.onClearMessages,
     required this.onDeleteReceivedFiles,
     required this.onClearTransferHistory,
   });
 
-  final ThemeMode themeMode;
-  final bool useDynamicColor;
-  final String colorTheme;
+  final ThemeEngine themeEngine;
   final int selectedFilesCount;
   final int messagesCount;
   final int transfersCount;
-  final ValueChanged<ThemeMode> onThemeModeChanged;
-  final VoidCallback onToggleDynamicColor;
-  final ValueChanged<String> onColorThemeChanged;
   final VoidCallback? onClearSelectedFiles;
   final Future<void> Function()? onClearMessages;
   final Future<void> Function() onDeleteReceivedFiles;
@@ -3322,30 +3246,14 @@ class _SettingsBottomSheet extends StatefulWidget {
 }
 
 class _SettingsBottomSheetState extends State<_SettingsBottomSheet> {
-  late ThemeMode _themeMode;
-  late bool _useDynamicColor;
-  late String _colorTheme;
+  PackageInfo? _packageInfo;
 
   @override
   void initState() {
     super.initState();
-    _themeMode = widget.themeMode;
-    _useDynamicColor = widget.useDynamicColor;
-    _colorTheme = widget.colorTheme;
-  }
-
-  @override
-  void didUpdateWidget(covariant _SettingsBottomSheet oldWidget) {
-    super.didUpdateWidget(oldWidget);
-    if (widget.themeMode != oldWidget.themeMode) {
-      _themeMode = widget.themeMode;
-    }
-    if (widget.useDynamicColor != oldWidget.useDynamicColor) {
-      _useDynamicColor = widget.useDynamicColor;
-    }
-    if (widget.colorTheme != oldWidget.colorTheme) {
-      _colorTheme = widget.colorTheme;
-    }
+    PackageInfo.fromPlatform().then((info) {
+      if (mounted) setState(() => _packageInfo = info);
+    });
   }
 
   @override
@@ -3353,116 +3261,128 @@ class _SettingsBottomSheetState extends State<_SettingsBottomSheet> {
     final colors = Theme.of(context).colorScheme;
     final bottomInset = MediaQuery.of(context).viewInsets.bottom;
 
-    return SafeArea(
-      child: Padding(
-        padding: EdgeInsets.fromLTRB(20, 20, 20, 20 + bottomInset),
-        child: SingleChildScrollView(
-          child: Column(
-            mainAxisSize: MainAxisSize.min,
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Row(
+    return ListenableBuilder(
+      listenable: widget.themeEngine,
+      builder: (context, _) {
+        final themeMode = widget.themeEngine.themeMode;
+        final useDynamicColor = widget.themeEngine.useDynamicColor;
+        final colorTheme = widget.themeEngine.colorTheme;
+
+        return SafeArea(
+          child: Padding(
+            padding: EdgeInsets.fromLTRB(20, 20, 20, 20 + bottomInset),
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
-                  const Icon(Icons.settings_outlined),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: Text(
-                      'Configurações',
-                      style: Theme.of(context).textTheme.titleLarge?.copyWith(
-                        fontWeight: FontWeight.bold,
+                  Row(
+                    children: [
+                      const Icon(Icons.settings_outlined),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          'Configurações',
+                          style:
+                              Theme.of(context).textTheme.titleLarge?.copyWith(
+                                fontWeight: FontWeight.bold,
+                              ),
+                        ),
                       ),
+                      IconButton(
+                        tooltip: 'Fechar',
+                        icon: const Icon(Icons.close),
+                        onPressed: () => Navigator.pop(context),
+                      ),
+                    ],
+                  ),
+                  const SizedBox(height: 18),
+                  Text(
+                    'Tema',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.bold,
                     ),
                   ),
-                  IconButton(
-                    tooltip: 'Fechar',
-                    icon: const Icon(Icons.close),
-                    onPressed: () => Navigator.pop(context),
+                  const SizedBox(height: 10),
+                  SizedBox(
+                    width: double.infinity,
+                    child: SegmentedButton<ThemeMode>(
+                      segments: const [
+                        ButtonSegment(
+                          value: ThemeMode.system,
+                          icon: Icon(Icons.brightness_auto_outlined),
+                          label: Text('Sistema'),
+                        ),
+                        ButtonSegment(
+                          value: ThemeMode.light,
+                          icon: Icon(Icons.light_mode_outlined),
+                          label: Text('Claro'),
+                        ),
+                        ButtonSegment(
+                          value: ThemeMode.dark,
+                          icon: Icon(Icons.dark_mode_outlined),
+                          label: Text('Escuro'),
+                        ),
+                      ],
+                      selected: {themeMode},
+                      onSelectionChanged: (selection) =>
+                          widget.themeEngine.setThemeMode(selection.single),
+                    ),
                   ),
-                ],
-              ),
-              const SizedBox(height: 18),
-              Text(
-                'Tema',
-                style: Theme.of(
-                  context,
-                ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 10),
-              SizedBox(
-                width: double.infinity,
-                child: SegmentedButton<ThemeMode>(
-                  segments: const [
-                    ButtonSegment(
-                      value: ThemeMode.system,
-                      icon: Icon(Icons.brightness_auto_outlined),
-                      label: Text('Sistema'),
+                  const SizedBox(height: 8),
+                  SwitchListTile(
+                    contentPadding: EdgeInsets.zero,
+                    secondary: const Icon(Icons.color_lens_outlined),
+                    title: const Text('Cores do papel de parede'),
+                    value: useDynamicColor,
+                    onChanged: (_) => widget.themeEngine.toggleDynamicColor(),
+                  ),
+                  const SizedBox(height: 12),
+                  Text(
+                    'Paleta de cores',
+                    style: Theme.of(context).textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.bold,
                     ),
-                    ButtonSegment(
-                      value: ThemeMode.light,
-                      icon: Icon(Icons.light_mode_outlined),
-                      label: Text('Claro'),
-                    ),
-                    ButtonSegment(
-                      value: ThemeMode.dark,
-                      icon: Icon(Icons.dark_mode_outlined),
-                      label: Text('Escuro'),
-                    ),
-                  ],
-                  selected: {_themeMode},
-                  onSelectionChanged: (selection) {
-                    final mode = selection.single;
-                    setState(() => _themeMode = mode);
-                    widget.onThemeModeChanged(mode);
-                  },
-                ),
-              ),
-              const SizedBox(height: 8),
-              SwitchListTile(
-                contentPadding: EdgeInsets.zero,
-                secondary: const Icon(Icons.color_lens_outlined),
-                title: const Text('Cores do papel de parede'),
-                value: _useDynamicColor,
-                onChanged: (_) {
-                  setState(() => _useDynamicColor = !_useDynamicColor);
-                  widget.onToggleDynamicColor();
-                },
-              ),
-              AnimatedCrossFade(
-                firstChild: const SizedBox.shrink(),
-                secondChild: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    const SizedBox(height: 8),
-                    Text(
-                      'Paleta de cores',
-                      style: Theme.of(context).textTheme.titleSmall?.copyWith(
-                        fontWeight: FontWeight.bold,
+                  ),
+                  if (useDynamicColor)
+                    Padding(
+                      padding: const EdgeInsets.only(top: 4),
+                      child: Text(
+                        'Usada quando cores do papel de parede não estão disponíveis.',
+                        style: TextStyle(
+                          color: colors.onSurfaceVariant,
+                          fontSize: 11,
+                        ),
                       ),
                     ),
-                    const SizedBox(height: 12),
-                    SizedBox(
-                      height: 50,
-                      child: ListView.builder(
-                        scrollDirection: Axis.horizontal,
-                        itemCount: appThemePresets.length,
-                        itemBuilder: (context, index) {
-                          final preset = appThemePresets[index];
-                          final isSelected = _colorTheme == preset.id;
-                          return Padding(
-                            padding: const EdgeInsets.only(right: 12),
+                  const SizedBox(height: 12),
+                  SizedBox(
+                    height: 50,
+                    child: ListView.builder(
+                      scrollDirection: Axis.horizontal,
+                      itemCount: appThemePresets.length,
+                      itemBuilder: (context, index) {
+                        final preset = appThemePresets[index];
+                        final isSelected = colorTheme == preset.id;
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 12),
+                          child: Tooltip(
+                            message: preset.name,
                             child: GestureDetector(
                               key: ValueKey('theme_preset_${preset.id}'),
                               onTap: () {
-                                setState(() => _colorTheme = preset.id);
-                                widget.onColorThemeChanged(preset.id);
+                                widget.themeEngine.setColorTheme(preset.id);
+                                if (widget.themeEngine.useDynamicColor) {
+                                  widget.themeEngine.toggleDynamicColor();
+                                }
                               },
-                              child: Container(
+                              child: AnimatedContainer(
+                                duration: const Duration(milliseconds: 150),
                                 width: 44,
                                 height: 44,
                                 decoration: BoxDecoration(
                                   shape: BoxShape.circle,
-                                  color:
-                                      Theme.of(context).brightness ==
+                                  color: Theme.of(context).brightness ==
                                           Brightness.dark
                                       ? preset.darkSeed
                                       : preset.lightSeed,
@@ -3501,79 +3421,96 @@ class _SettingsBottomSheetState extends State<_SettingsBottomSheet> {
                                     : null,
                               ),
                             ),
-                          );
-                        },
-                      ),
+                          ),
+                        );
+                      },
                     ),
-                  ],
-                ),
-                crossFadeState: _useDynamicColor
-                    ? CrossFadeState.showFirst
-                    : CrossFadeState.showSecond,
-                duration: const Duration(milliseconds: 200),
+                  ),
+                  const Divider(height: 32),
+                  Text(
+                    'Apagar',
+                    style: Theme.of(context).textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  _SettingsAction(
+                    icon: Icons.chat_bubble_outline,
+                    title: 'Mensagens',
+                    subtitle: '${widget.messagesCount} salva(s)',
+                    onPressed: widget.onClearMessages == null
+                        ? null
+                        : () async {
+                            await widget.onClearMessages!();
+                            if (!context.mounted) return;
+                            Navigator.pop(context);
+                          },
+                  ),
+                  _SettingsAction(
+                    icon: Icons.attach_file,
+                    title: 'Arquivos selecionados',
+                    subtitle: '${widget.selectedFilesCount} na fila de envio',
+                    onPressed: widget.onClearSelectedFiles == null
+                        ? null
+                        : () {
+                            widget.onClearSelectedFiles!();
+                            Navigator.pop(context);
+                          },
+                  ),
+                  _SettingsAction(
+                    icon: Icons.download_done,
+                    title: 'Arquivos recebidos',
+                    subtitle: 'Remove arquivos da pasta de recebimento',
+                    onPressed: () async {
+                      await widget.onDeleteReceivedFiles();
+                      if (!context.mounted) return;
+                      Navigator.pop(context);
+                    },
+                  ),
+                  _SettingsAction(
+                    icon: Icons.history,
+                    title: 'Histórico',
+                    subtitle: '${widget.transfersCount} transferência(s)',
+                    onPressed: widget.onClearTransferHistory == null
+                        ? null
+                        : () async {
+                            await widget.onClearTransferHistory!();
+                            if (!context.mounted) return;
+                            Navigator.pop(context);
+                          },
+                  ),
+                  const SizedBox(height: 8),
+                  Text(
+                    'Arquivos recebidos apagados aqui não são recuperados pelo app.',
+                    style: TextStyle(
+                      color: colors.onSurfaceVariant,
+                      fontSize: 12,
+                    ),
+                  ),
+                  const Divider(height: 32),
+                  Row(
+                    children: [
+                      Icon(
+                        Icons.info_outline,
+                        size: 20,
+                        color: colors.onSurfaceVariant,
+                      ),
+                      const SizedBox(width: 10),
+                      Text(
+                        'Versão ${_packageInfo?.version ?? '—'}',
+                        style: TextStyle(
+                          color: colors.onSurfaceVariant,
+                          fontSize: 13,
+                        ),
+                      ),
+                    ],
+                  ),
+                ],
               ),
-              const Divider(height: 32),
-              Text(
-                'Apagar',
-                style: Theme.of(
-                  context,
-                ).textTheme.titleMedium?.copyWith(fontWeight: FontWeight.bold),
-              ),
-              const SizedBox(height: 8),
-              _SettingsAction(
-                icon: Icons.chat_bubble_outline,
-                title: 'Mensagens',
-                subtitle: '${widget.messagesCount} salva(s)',
-                onPressed: widget.onClearMessages == null
-                    ? null
-                    : () async {
-                        await widget.onClearMessages!();
-                        if (!context.mounted) return;
-                        Navigator.pop(context);
-                      },
-              ),
-              _SettingsAction(
-                icon: Icons.attach_file,
-                title: 'Arquivos selecionados',
-                subtitle: '${widget.selectedFilesCount} na fila de envio',
-                onPressed: widget.onClearSelectedFiles == null
-                    ? null
-                    : () {
-                        widget.onClearSelectedFiles!();
-                        Navigator.pop(context);
-                      },
-              ),
-              _SettingsAction(
-                icon: Icons.download_done,
-                title: 'Arquivos recebidos',
-                subtitle: 'Remove arquivos da pasta de recebimento',
-                onPressed: () async {
-                  await widget.onDeleteReceivedFiles();
-                  if (!context.mounted) return;
-                  Navigator.pop(context);
-                },
-              ),
-              _SettingsAction(
-                icon: Icons.history,
-                title: 'Histórico',
-                subtitle: '${widget.transfersCount} transferência(s)',
-                onPressed: widget.onClearTransferHistory == null
-                    ? null
-                    : () async {
-                        await widget.onClearTransferHistory!();
-                        if (!context.mounted) return;
-                        Navigator.pop(context);
-                      },
-              ),
-              const SizedBox(height: 8),
-              Text(
-                'Arquivos recebidos apagados aqui não são recuperados pelo app.',
-                style: TextStyle(color: colors.onSurfaceVariant, fontSize: 12),
-              ),
-            ],
+            ),
           ),
-        ),
-      ),
+        );
+      },
     );
   }
 }
