@@ -22,6 +22,7 @@ class TransferClient {
   }) async {
     log('[TransferClient] Starting send to $peerBaseUri (Session: $sessionId)');
     try {
+      await _checkHealth(peerBaseUri);
       final token = await _pair(peerBaseUri, sessionId, pin, senderName);
       if (text != null && text.isNotEmpty) {
         await _postText(peerBaseUri, sessionId, text, senderName, token);
@@ -38,6 +39,37 @@ class TransferClient {
     }
   }
 
+  Future<void> _checkHealth(Uri peerBaseUri) async {
+    final uri = peerBaseUri.replace(path: '/health');
+    log('[TransferClient] Checking server health at $uri');
+    final client = HttpClient();
+    try {
+      final request = await client
+          .getUrl(uri)
+          .timeout(const Duration(seconds: 5));
+      final response = await request
+          .close()
+          .timeout(const Duration(seconds: 5));
+      await response.drain<void>();
+      log('[TransferClient] Health check OK (HTTP ${response.statusCode})');
+      if (response.statusCode < 200 || response.statusCode >= 300) {
+        throw Exception(
+          'Server at $uri returned HTTP ${response.statusCode}',
+        );
+      }
+    } on TimeoutException {
+      throw Exception(
+        'Server at $uri did not respond within 5s — '
+        'check that the receiver app is open and on the same network',
+      );
+    } catch (e) {
+      log('[TransferClient] Health check failed: $e');
+      throw Exception('Cannot reach server at $peerBaseUri: $e');
+    } finally {
+      client.close(force: true);
+    }
+  }
+
   Future<String> _pair(
     Uri peerBaseUri,
     String sessionId,
@@ -49,11 +81,31 @@ class TransferClient {
       path: '/sessions/$sessionId',
     );
     log('[TransferClient] Connecting to WebSocket for pairing: $wsUri');
-    final ws = await WebSocket.connect(wsUri.toString());
+    WebSocket ws;
+    try {
+      ws = await WebSocket.connect(wsUri.toString()).timeout(
+        const Duration(seconds: 10),
+        onTimeout: () => throw TimeoutException(
+          'WebSocket connection to $wsUri timed out after 10s',
+        ),
+      );
+    } on TimeoutException catch (e) {
+      log('[TransferClient] WebSocket connect timed out: $e');
+      throw Exception('Could not connect to receiver at $wsUri: $e');
+    } catch (e) {
+      log('[TransferClient] WebSocket connect failed: $e');
+      throw Exception('Could not connect to receiver at $wsUri: $e');
+    }
+    log('[TransferClient] WebSocket connected to $wsUri');
     try {
       log('[TransferClient] Sending pairing PIN: $pin');
       ws.add(jsonEncode({'type': 'pin', 'pin': pin, 'senderName': senderName}));
-      final raw = await ws.first.timeout(const Duration(seconds: 60));
+      final raw = await ws.first.timeout(
+        const Duration(seconds: 90),
+        onTimeout: () => throw TimeoutException(
+          'No pairing response after 90s — receiver did not accept/refuse',
+        ),
+      );
       final data = jsonDecode(raw as String) as Map<String, dynamic>;
       log('[TransferClient] Received pairing response: ${data['type']}');
       if (data['type'] != 'accept') {
@@ -237,16 +289,20 @@ class TransferClient {
     required Uri peerBaseUri,
     required DeviceIdentity localIdentity,
     String? localHost,
+    bool? selected,
   }) async {
     final client = HttpClient();
     try {
       final uri = peerBaseUri.replace(path: '/peers');
-      log('[TransferClient] Announcing local identity to $uri');
+      log('[TransferClient] Announcing local identity to $uri (selected: $selected)');
       final request = await client.postUrl(uri);
       request.headers.contentType = ContentType.json;
       final payload = localIdentity.toJson();
       if (localHost != null) {
         payload['host'] = localHost;
+      }
+      if (selected != null) {
+        payload['selected'] = selected;
       }
       request.write(jsonEncode(payload));
       final response = await request.close().timeout(

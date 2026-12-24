@@ -9,6 +9,12 @@ import 'package:path/path.dart' as p;
 import '../models/device.dart';
 import '../models/transfer.dart';
 
+class SelectionEvent {
+  SelectionEvent({required this.selector, required this.selected});
+  final DeviceIdentity selector;
+  final bool selected;
+}
+
 class IncomingPairingRequest {
   IncomingPairingRequest({
     required this.sessionId,
@@ -49,6 +55,7 @@ class LocalShareServer {
   final _textController = StreamController<ReceivedText>.broadcast();
   final _progressController = StreamController<TransferProgress>.broadcast();
   final _peerController = StreamController<DiscoveredPeer>.broadcast();
+  final _selectionController = StreamController<SelectionEvent>.broadcast();
 
   Stream<IncomingPairingRequest> get onPairingRequest =>
       _pairingController.stream;
@@ -58,6 +65,8 @@ class LocalShareServer {
   Stream<TransferProgress> get onProgress => _progressController.stream;
 
   Stream<DiscoveredPeer> get onPeerAnnounced => _peerController.stream;
+
+  Stream<SelectionEvent> get onSelectionChanged => _selectionController.stream;
 
   int get port => _server?.port ?? identity.port;
 
@@ -80,6 +89,7 @@ class LocalShareServer {
     await _textController.close();
     await _progressController.close();
     await _peerController.close();
+    await _selectionController.close();
   }
 
   Future<void> _handleRequest(HttpRequest request) async {
@@ -101,12 +111,19 @@ class LocalShareServer {
             request.connectionInfo?.remoteAddress.address ??
             '127.0.0.1';
 
+        final peerIdentity = DeviceIdentity(id: id, name: name, port: port);
         final peer = DiscoveredPeer(
-          identity: DeviceIdentity(id: id, name: name, port: port),
+          identity: peerIdentity,
           host: host,
           lastSeen: DateTime.now(),
         );
         _peerController.add(peer);
+        final selected = data['selected'] as bool?;
+        if (selected != null) {
+          _selectionController.add(
+            SelectionEvent(selector: peerIdentity, selected: selected),
+          );
+        }
         return _json(request, {'ok': true});
       }
       if ((request.method == 'GET' || request.method == 'HEAD') &&
@@ -129,6 +146,9 @@ class LocalShareServer {
           '[LocalShareServer] Upgrading WebSocket request for Session: $sessionId',
         );
         final socket = await WebSocketTransformer.upgrade(request);
+        developer.log(
+          '[LocalShareServer] WebSocket upgraded for Session: $sessionId',
+        );
         _sessionSockets[sessionId] = socket;
         socket.listen(
           (message) => _handlePairingMessage(sessionId, socket, message),
@@ -138,6 +158,13 @@ class LocalShareServer {
             );
             _sessionSockets.remove(sessionId);
           },
+          onError: (Object error) {
+            developer.log(
+              '[LocalShareServer] WebSocket error on Session $sessionId: $error',
+            );
+            _sessionSockets.remove(sessionId);
+          },
+          cancelOnError: true,
         );
         return;
       }

@@ -17,7 +17,7 @@ import 'services/file_picker_service.dart';
 import 'services/first_run_store.dart';
 import 'services/history_service.dart';
 import 'services/local_share_server.dart'
-    show LocalShareServer, IncomingPairingRequest;
+    show LocalShareServer, IncomingPairingRequest, SelectionEvent;
 import 'services/transfer_client.dart';
 import 'services/settings_store.dart';
 import 'services/theme_engine.dart';
@@ -224,6 +224,8 @@ class _HomeScreenState extends State<HomeScreen> {
   bool _busy = false;
   bool _isScanning = false;
   String? _receiveDirPath;
+  // key = selector device id, value = selector identity
+  final _incomingSelectors = <String, DeviceIdentity>{};
   VoidCallback? _onPeersChanged;
   VoidCallback? _onSessionsChanged;
 
@@ -318,6 +320,7 @@ class _HomeScreenState extends State<HomeScreen> {
       });
       _server!.onReceivedText.listen(_handleIncomingText);
       _server!.onPeerAnnounced.listen(_handlePeerAnnouncement);
+      _server!.onSelectionChanged.listen(_handleSelectionChanged);
       setState(() {
         _status = 'Listening on port $port';
       });
@@ -703,6 +706,17 @@ class _HomeScreenState extends State<HomeScreen> {
     _onPeersChanged?.call();
   }
 
+  void _handleSelectionChanged(SelectionEvent event) {
+    if (!mounted) return;
+    setState(() {
+      if (event.selected) {
+        _incomingSelectors[event.selector.id] = event.selector;
+      } else {
+        _incomingSelectors.remove(event.selector.id);
+      }
+    });
+  }
+
   Future<void> _showTutorialIfNeeded() async {
     if (!await _firstRunStore.shouldShowTutorial() || !mounted) return;
     await _showTutorial();
@@ -782,22 +796,24 @@ class _HomeScreenState extends State<HomeScreen> {
   }
 
   void _togglePeer(DiscoveredPeer peer) {
+    final wasSelected = _selectedPeerIds.contains(peer.identity.id);
     setState(() {
-      if (_selectedPeerIds.contains(peer.identity.id)) {
+      if (wasSelected) {
         _selectedPeerIds.remove(peer.identity.id);
       } else {
         _selectedPeerIds.add(peer.identity.id);
-        _announceToPeer(peer);
       }
     });
+    _announceToPeer(peer, selected: !wasSelected);
     _onPeersChanged?.call();
   }
 
-  Future<void> _announceToPeer(DiscoveredPeer peer) async {
+  Future<void> _announceToPeer(DiscoveredPeer peer, {bool? selected}) async {
     try {
       await _transferClient.announce(
         peerBaseUri: peer.baseUri,
         localIdentity: _identity,
+        selected: selected,
       );
     } catch (e) {
       log('Failed to announce to peer: $e');
@@ -832,6 +848,7 @@ class _HomeScreenState extends State<HomeScreen> {
     };
 
     setState(() {
+      _busy = true;
       _sessions
         ..clear()
         ..addAll(sessions);
@@ -851,6 +868,7 @@ class _HomeScreenState extends State<HomeScreen> {
 
     if (!confirmed) {
       setState(() {
+        _busy = false;
         for (final id in sessions.keys) {
           _sessions[id] = sessions[id]!.transition(SessionState.refused);
         }
@@ -862,7 +880,6 @@ class _HomeScreenState extends State<HomeScreen> {
     }
 
     setState(() {
-      _busy = true;
       _status = 'Sending to ${peers.length} peer(s)…';
     });
 
@@ -1317,6 +1334,12 @@ class _HomeScreenState extends State<HomeScreen> {
               onCopyError: _copyError,
               onRename: _renameDevice,
             ),
+            if (_incomingSelectors.isNotEmpty) ...[
+              const SizedBox(height: 12),
+              _IncomingSelectorBanner(
+                selectors: _incomingSelectors.values.toList(),
+              ),
+            ],
             const SizedBox(height: 20),
 
             _RecentTransfersSection(
@@ -4179,6 +4202,74 @@ class _ReceivedFilesPanel extends StatelessWidget {
           },
         ),
       ],
+    );
+  }
+}
+
+class _IncomingSelectorBanner extends StatelessWidget {
+  const _IncomingSelectorBanner({required this.selectors});
+
+  final List<DeviceIdentity> selectors;
+
+  @override
+  Widget build(BuildContext context) {
+    final colors = Theme.of(context).colorScheme;
+    final theme = Theme.of(context);
+    final names = selectors.map((s) => s.name).join(', ');
+    final label = selectors.length == 1
+        ? '${selectors.first.name} quer enviar para você'
+        : '${selectors.length} dispositivos querem enviar para você';
+
+    return Container(
+      decoration: BoxDecoration(
+        color: colors.secondaryContainer,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(
+          color: colors.secondary.withValues(alpha: 0.4),
+          width: 1,
+        ),
+      ),
+      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+      child: Row(
+        children: [
+          Container(
+            padding: const EdgeInsets.all(8),
+            decoration: BoxDecoration(
+              color: colors.secondary.withValues(alpha: 0.15),
+              shape: BoxShape.circle,
+            ),
+            child: Icon(
+              Icons.wifi_tethering,
+              color: colors.secondary,
+              size: 20,
+            ),
+          ),
+          const SizedBox(width: 12),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  label,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.bold,
+                    color: colors.onSecondaryContainer,
+                  ),
+                ),
+                if (selectors.length > 1)
+                  Text(
+                    names,
+                    style: theme.textTheme.bodySmall?.copyWith(
+                      color: colors.onSecondaryContainer.withValues(alpha: 0.8),
+                    ),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                  ),
+              ],
+            ),
+          ),
+        ],
+      ),
     );
   }
 }

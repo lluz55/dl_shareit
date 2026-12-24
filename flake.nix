@@ -37,11 +37,13 @@
 
       dl_shareit = pkgs.stdenv.mkDerivation {
         pname = "dl_shareit";
-        version = "1.0.1";
+        version = "1.0.0";
 
-        src = ./dl_shareit-linux-x64.tar.gz;
+        src = pkgs.fetchurl {
+          url = "https://github.com/lluz55/dl_shareit/releases/download/v1.0.0/dl_shareit-linux-x64.tar.gz";
+          hash = "sha256-oyrISTJPv0HLdzrZiSjkPrDQu+JqaTAN38c+oq22/pI=";
+        };
 
-        # The tarball extracts to multiple top-level entries (no single dir)
         sourceRoot = ".";
 
         nativeBuildInputs = [ pkgs.makeWrapper ];
